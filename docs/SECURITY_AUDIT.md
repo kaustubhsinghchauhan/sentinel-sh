@@ -60,7 +60,7 @@ from the ordinary regression results.
 | ID | Classification and source | Preconditions and impact | Fix, evidence and residual risk |
 | --- | --- | --- | --- |
 | H1 | **High · confirmed**. `sentinel:1–10` launcher and `lib/sentinel.py:682–690` `main`. | An elevated invocation inherits an unsafe executable search path or Python startup environment. The original launcher selected Bash, dirname and Python through PATH and allowed Python environment and user-site overrides. This could run code with the invoking privileges. | Pin Bash, dirname and Python, ignore Python environment and user-site settings, and set a system PATH in privileged CLI execution. Bats covers interpreter selection and Python environment overrides. The checkout and interpreter must be trusted. Bash startup, system Python hooks, dynamic loader settings and privileged harnesses launched directly still depend on the operator supplying a sanitized environment. |
-| H2 | **High · confirmed**. `lib/phase2.py:328–383` `nft_action`, `nft_transaction`. | A valid pending action targets a same-name table in the victim namespace. Original install could reuse the table and original recovery deleted by name. It could change or delete unrelated rules in that namespace. | Use exclusive table creation with an action-specific ownership chain in the batch. Recovery checks the ownership chain and deletes by the inspected table handle. Reject caller and PID 1 network namespaces and scoped IPv6 inputs. Ordinary tests cover ownerless, matching, and mismatched markers, install failure propagation and read-only recovery after a missing table. The operator reported normal isolation, expiry and cleanup. Live collision refusal and failed-batch rollback are pending. The marker checks structure under trusted administration. An administrator with write authority in the victim namespace can duplicate an exact marker, so it cannot authenticate ownership against that administrator. Legacy ownerless tables require operator inspection. |
+| H2 | **High · confirmed**. `lib/phase2.py:328–383` `nft_action`, `nft_transaction`. | A valid pending action targets a same-name table in the victim namespace. Original install could reuse the table and original recovery deleted by name. It could change or delete unrelated rules in that namespace. | Use exclusive table creation with an action-specific ownership chain in the batch. Recovery checks the ownership chain and deletes by the inspected table handle. Reject caller and PID 1 network namespaces and scoped IPv6 inputs. Ordinary tests cover ownerless, matching, and mismatched markers, install failure propagation and read-only recovery after a missing table. The operator reported normal isolation, expiry and cleanup, plus live collision refusal and failed-batch rollback. See the release reconciliation below. The marker checks structure under trusted administration. An administrator with write authority in the victim namespace can duplicate an exact marker, so it cannot authenticate ownership against that administrator. Legacy ownerless tables require operator inspection. |
 | H3 | **High · unverified concern and release blocker**. `lib/phase2.py:155–221,561–610` `exclusive_cgroup`, `cgroup_actuate`, `process_actuate`, `Response.recover`. | If a second actor can move a process into the configured cgroup or replace its path between membership inspection and freezer access, a freezer change could affect a different process or scope. The pidfd ties the target identity to the signal path. The freezer operates on a group. | Use the default pidfd path in the supported lab. The optional freezer requires exclusive control of membership and topology. A safe fix needs a kernel-backed ownership and migration design with an isolated lab test. Ordinary lifecycle tests do not exercise the freezer. |
 | H4 | **High · accepted lab limitation and release blocker for untrusted deployment**. `lib/phase2.py:47–153,192–222,441–609` `process_identity`, `exact_worker`, `process_actuate`, `Response`; `lib/sentinel.py:177–250` `Ledger`. | A same-UID writer can influence worker registrations and mutable state. A privileged operator can also influence the host sensors and namespace configuration. An unkeyed hash chain cannot authenticate those inputs against their writer. | Keep code, parent directories, live state and privileged sensors under exclusive operator control. Live and imported evidence need separation at the deployment boundary. An independently authenticated state source or privilege-separated responder is required before supporting hostile co-tenants or untrusted configuration. |
 | M1 | **Medium · confirmed**. `lib/phase2.py:441–531,561–609` `Response.contain`, `Response.recover`. | A caller constructs `Response` with a non-v1 configuration and an enforce policy, bypassing CLI validation. Manual worker and recovery paths previously had no detector guard. Malformed incident references could also be accepted as a set. | Require v1 at both API entry points and unique, integer, backward-only incident references. Unknown recovery targets fail closed. Ordinary tests cover non-v1 and shadow response refusal, replay references, and a valid v1 response. With a changed non-v1 config, recovery requires returning to the trusted v1 config. |
@@ -76,7 +76,7 @@ from the ordinary regression results.
 
 **Findings totals** — 0 critical, 4 high, 8 medium, 2 low.
 
-## Verification matrix
+## Phase 4.1 verification matrix
 
 | Privilege | Command | Phase 4.1 result |
 | --- | --- | --- |
@@ -165,8 +165,29 @@ in all three namespaces and IPv4/IPv6 routes. Retain the exit status and
 output. If cleanup or namespace ownership is uncertain, retain the VM and
 inspect the printed table names and fixture marker before intervening.
 
-Remaining release blockers are live auditd and nftables validation, cgroup
-membership and topology authority if that path is shipped for use, independent
-evidence authentication for external evidentiary claims, and privilege
-separation for hostile or multi-user deployments. This audit supports further
-disposable-VM validation. It provides no production safety assessment.
+## Phase 4.4 release reconciliation
+
+The operator reports post-fix auditd operation matching, exact rule restoration,
+verified v1 automatic stop and recovery with 50 records verified, 4/4 shadow
+auditd fixtures with rules restored, and a dedicated SSH handshake. Saved
+before/after audit-rule listings matched independently, and the saved v1
+follow-up status snapshots reported zero lost events and zero backlog at both
+sampling points. This does not establish complete event delivery.
+
+For H2, the operator reports normal nftables blocking, expiry, connectivity
+restoration, and cleanup. The saved normal ruleset captures matched
+independently. The operator also reports that the negative kernel probe exited
+0, refused the existing-table collision, rolled back the failed batch, and
+preserved the original rulesets and routes. The negative kernel output and
+route snapshots were unavailable for independent inspection. H2 and M4 are
+mitigated within the trusted-administrator scope on the basis of this scoped
+operator evidence and the ordinary regressions. See the
+[release checklist](RELEASE_CHECKLIST.md) for evidence and the release condition.
+
+H3 remains excluded. Keep the cgroup freezer unset or null and use pidfds.
+H4 and the evidence-provenance limitation in M6 remain boundaries of the
+release. Hostile multi-user use requires privilege separation. External
+evidentiary claims require an independently authenticated anchor. The
+[research report](RESEARCH_FINAL.md#negative-results-and-known-blind-spots)
+describes detector blind spots, incomplete sensor coverage, and the limits
+of the synthetic evidence.

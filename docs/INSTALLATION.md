@@ -75,12 +75,12 @@ For manual operation, follow the [operations guide](OPERATIONS.md).
 
 ## Platform status
 
-- **Ubuntu 26.04 ARM64 (AArch64)** is the locally verified ordinary lab
-  platform. Phase 4.4 used Bash 5.3.9 and system Python 3.14.4. Native AArch64
-  audit matching has synthetic test coverage. Live post-fix auditd and
-  nftables checks are pending.
-- **Ubuntu 24.04 x86-64 and ARM64** are CI targets for Bash 5 and Python 3.12.
-  Hosted results for the candidate are pending.
+- **Ubuntu 26.04 ARM64 (AArch64)** passed the exact-commit local clean checkout,
+  dependency preflight and ordinary tests with Bash 5.3.9 and Python 3.14.4.
+  Privileged VM results and their evidence status are listed separately in the
+  [release checklist](RELEASE_CHECKLIST.md).
+- **Ubuntu 24.04 x86-64 and ARM64** both passed dependency installation and
+  ordinary tests on `6f0f473` in [GitHub Actions run 47184112017](https://github.com/kaustubhsinghchauhan/sentinel-sh/actions/runs/47184112017).
 - Other releases, architectures, non-Linux hosts, and environments where
   procfs, inotify, or pidfds are restricted have no Phase 4.4 validation.
 
