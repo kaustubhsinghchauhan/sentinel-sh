@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from detection import CANARY, Detector, behavioral_matches, canary_transition
+from detection import CANARY, behavioral_matches, canary_transition, make_detector
 from phase2 import AuthMonitor, settings
 
 RULES = {
@@ -23,14 +23,23 @@ def digest(value):
 def detector_fingerprint():
     directory = Path(__file__).resolve().parent
     return digest({name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
-                   for name in ("detection.py", "sentinel.py", "phase2.py")})
+                   for name in ("detection.py", "detection_v2.py", "detection_v21.py",
+                                "sentinel.py", "phase2.py", "shadow.py")})
 
 
 def provenance(cfg):
+    version = cfg.get("detector_version", "v1")
+    files = ("detection.py", "phase2.py")
+    versions = cfg.get("shadow_detectors", (version,))
+    if any(item != "v1" for item in versions):
+        files += ("detection_v2.py",)
+    if "v2.1" in versions:
+        files += ("detection_v21.py",)
     rule_sources = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                    for name in ("detection.py", "phase2.py")}
-    return {"replay_schema": 1, "detector_sha256": detector_fingerprint(),
+                    for name in files}
+    return {"replay_schema": 1, "detector_version": version, "detector_sha256": detector_fingerprint(),
             "rules_sha256": digest(rule_sources),
+            "shadow_detectors": cfg.get("shadow_detectors", []),
             "configuration_sha256": digest({key: str(value) if isinstance(value, Path) else value
                                             for key, value in cfg.items()}),
             "ssh_policy": {key: cfg["policy"][key] for key in ("ssh_window", "ssh_threshold")},
@@ -75,22 +84,22 @@ def file_alert(detector, row, canary_bad):
         return canary_bad, ("canary_integrity", [row["seq"]], {"path": CANARY}) if alerted else None
     if row["source"] != "inotify":
         return canary_bad, None
-    result = detector.add(row["detector_ns"] / 1e9, row["path"], set(row["operations"]),
-                          row["entropy_delta"], row["seq"])
+    result = detector.observe(row, row["seq"])
     if result:
         signals, evidence = result
         return canary_bad, ("behavioral_correlation", evidence, {"signals": signals})
     return canary_bad, None
 
 
-def replay_alerts(rows, session, variant="full", rule=None):
-    detector = Detector(variant)
+def replay_alerts(rows, session, variant="full", rule=None, version=None):
+    version = version or session.get("detector_version", "v1")
+    detector = make_detector(version, variant)
     auth = AuthMonitor(settings(session["ssh_policy"])) if rule == "ssh_brute_force" else None
     generation, canary_bad = None, False
     for row in rows:
         event = None
         if row["kind"] == "coverage" and row["reason"] in {"periodic", "inotify_queue_overflow"}:
-            detector = Detector(variant)
+            detector = make_detector(version, variant)
         elif (row["kind"] == "file" and auth is None
               and (variant != "file-rate-only" or row["path"] != CANARY)):
             canary_bad, event = file_alert(detector, row, canary_bad)
@@ -107,6 +116,7 @@ def replay_alerts(rows, session, variant="full", rule=None):
 
 def replay_incident(records, incident, evidence, session):
     result = {"incident_id": incident["id"], "scope": "recorded detector inputs only",
+              "detector_version": session.get("detector_version", "v1") if session else None,
               "recorded_detector_sha256": session.get("detector_sha256") if session else None,
               "recorded_rules_sha256": session.get("rules_sha256") if session else None,
               "recorded_configuration_sha256": session.get("configuration_sha256") if session else None,
@@ -116,6 +126,8 @@ def replay_incident(records, incident, evidence, session):
         gaps.append("supported detector session metadata is missing")
     if incident["rule"] not in RULES:
         gaps.append("incident rule is unsupported")
+    if session and incident.get("detector_version", "v1") != result["detector_version"]:
+        gaps.append("incident and recorded session detector versions disagree")
     if gaps:
         return dict(result, status="inconclusive")
     rule = incident["rule"]
@@ -168,7 +180,9 @@ def describe(command, records, incident_id):
                     "attribution": row.get("attribution", {"status": "unavailable"})} for row in evidence]
     signals = incident.get("signals")
     matches = []
-    if incident["rule"] == "behavioral_correlation" and signals:
+    if incident["rule"] == "behavioral_correlation" and signals and "matched_rules" in signals:
+        matches = signals["matched_rules"]
+    elif incident["rule"] == "behavioral_correlation" and signals:
         mutations = {row["path"] for row in evidence if {"rename", "delete"}.intersection(row["operations"])}
         matches = behavioral_matches("full", signals["write_paths"], signals["entropy_rise_paths"], len(mutations))
     elif incident["rule"] == "ssh_brute_force":

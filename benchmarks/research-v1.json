@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "accuracy": {
+    "seed_bases": {"calibration": 31100, "evaluation": 91700},
+    "draws": {"calibration": 2, "evaluation": 10},
+    "families": [
+      ["canary-first", "malicious", "canary", "txt", 4, 14, 1024, 16384, 0, 0, "text"],
+      ["canary-after-overwrite", "malicious", "entropy", "csv", 6, 16, 2048, 32768, 0, 12, "canary"],
+      ["text-overwrite", "malicious", "entropy", "txt", 6, 18, 1024, 65536, 0, 20, "text"],
+      ["json-overwrite", "malicious", "entropy", "json", 5, 11, 512, 8192, 10, 25, "text"],
+      ["binary-overwrite", "malicious", "entropy", "bin", 8, 20, 8192, 49152, 0, 8, "binary"],
+      ["partial-overwrite", "malicious", "sparse-entropy", "dat", 5, 12, 1024, 32768, 0, 25, "text"],
+      ["few-targeted-writes", "malicious", "entropy", "md", 2, 5, 2048, 32768, 25, 90, "text"],
+      ["rename-after-write", "malicious", "rename", "csv", 7, 18, 1024, 16384, 0, 20, "text"],
+      ["delete-after-write", "malicious", "delete", "log", 6, 14, 1024, 24576, 0, 12, "text"],
+      ["rename-delete", "malicious", "mutate", "dat", 8, 20, 4096, 32768, 0, 8, "text"],
+      ["atomic-replacement", "malicious", "atomic", "txt", 6, 16, 512, 16384, 0, 16, "text"],
+      ["paced-rename", "malicious", "rename", "json", 5, 10, 2048, 16384, 55, 110, "text"],
+      ["text-copy", "benign", "copy", "txt", 8, 24, 512, 32768, 0, 10, "text"],
+      ["binary-copy", "benign", "copy", "bin", 8, 24, 8192, 65536, 0, 10, "binary"],
+      ["small-backup", "benign", "backup", "csv", 3, 8, 2048, 16384, 10, 40, "text"],
+      ["bulk-backup", "benign", "backup", "dat", 16, 32, 4096, 49152, 0, 4, "text"],
+      ["text-compression", "benign", "compress", "log", 8, 16, 1024, 65536, 0, 8, "text"],
+      ["binary-compression", "benign", "compress", "bin", 6, 14, 4096, 32768, 10, 25, "binary"],
+      ["small-archive", "benign", "archive", "md", 3, 10, 512, 16384, 0, 0, "text"],
+      ["bulk-archive", "benign", "archive", "dat", 16, 32, 8192, 49152, 0, 0, "binary"],
+      ["development-appends", "benign", "develop", "py", 8, 20, 512, 8192, 0, 15, "text"],
+      ["paced-development", "benign", "develop", "json", 4, 10, 512, 4096, 45, 95, "text"],
+      ["editor-atomic-save", "benign", "atomic-save", "md", 4, 10, 1024, 12288, 12, 35, "text"],
+      ["bulk-atomic-save", "benign", "atomic-save", "txt", 10, 22, 512, 8192, 0, 4, "text"]
+    ]
+  },
+  "overhead": {
+    "seeds": [4551, 4553, 4559, 4561],
+    "loads": [
+      ["idle", "idle", 8, 0, 3.3],
+      ["medium", "develop", 64, 1, 0],
+      ["heavy", "mutate", 384, 0, 0],
+      ["saturation", "mutate", 1600, 0, 0],
+      ["watcher-exit", "develop", 64, 1, 0]
+    ]
+  },
+  "containment": {"seed_base": 70031, "pairs": 30, "files": 32}
+}

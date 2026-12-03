@@ -18,8 +18,8 @@ import sys
 import time
 import uuid
 
-from detection import CANARY, Detector, canary_transition
-from phase2 import (AUDIT_LOG, AuthMonitor, Response, hardening_audit, identity_key,
+from detection import CANARY, DETECTOR_VERSIONS, Detector, canary_transition, make_detector
+from phase2 import (AUDIT_LOG, AttributionError, AuthMonitor, Response, hardening_audit, identity_key,
                     process_identity, register_worker, settings, start_wall)
 
 SAMPLE = 65536
@@ -44,9 +44,23 @@ def unique_object(pairs):
 
 def config(path, offline=False):
     data = json.loads(path.read_text(), object_pairs_hook=unique_object)
-    if not isinstance(data, dict) or set(data) - {"root", "state", "audit_log", "policy"}:
-        raise ValueError("configuration requires root and state, with optional audit_log and policy")
+    if not isinstance(data, dict) or set(data) - {
+            "root", "state", "audit_log", "policy", "detector_version", "shadow_detectors"}:
+        raise ValueError("invalid configuration keys")
     data["policy"] = settings(data.get("policy", {}))
+    version = data.get("detector_version", "v1")
+    if version not in DETECTOR_VERSIONS:
+        raise ValueError("detector_version must be v1, v2 or v2.1")
+    if version != "v1" and data["policy"]["mode"] != "observe":
+        raise ValueError(f"Detector {version} requires observe mode")
+    if "shadow_detectors" in data:
+        versions = data["shadow_detectors"]
+        if (not isinstance(versions, list) or any(item not in DETECTOR_VERSIONS for item in versions)
+                or len(versions) < 2 or len(set(versions)) != len(versions)):
+            raise ValueError("shadow_detectors requires at least two distinct known detector versions")
+        if ("detector_version" in data or data["policy"]["mode"] != "observe"
+                or data["policy"]["auth_log"] is not None):
+            raise ValueError("shadow_detectors requires filesystem-only observe mode and no primary detector")
     for key in ("root", "state", "audit_log"):
         value = data.get(key, "/var/log/audit/audit.log" if key == "audit_log" else None)
         if not isinstance(value, str) or not Path(value).is_absolute() or "\0" in value:
@@ -59,7 +73,7 @@ def config(path, offline=False):
     return data
 
 
-def fingerprint(root, relative, full=False):
+def fingerprint(root, relative, full=False, blocks=False, context=False):
     """Open each component without following symlinks or blocking on special files."""
     fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -84,9 +98,18 @@ def fingerprint(root, relative, full=False):
             if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                     after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 return None
-            return {"sha256": digest.hexdigest(), "bytes": after.st_size,
+            mark = {"sha256": digest.hexdigest(), "bytes": after.st_size,
                     "mode": stat.S_IMODE(after.st_mode), "mtime_ns": after.st_mtime_ns,
                     "entropy": round(entropy(sample), 4)}
+            if blocks and not full and len(sample) >= 256:
+                mark["sample_blocks"] = [
+                    hashlib.sha256(sample[len(sample) * index // 4:len(sample) * (index + 1) // 4]).hexdigest()
+                    for index in range(4)
+                ]
+            if context and not full:
+                from detection_v21 import format_hint
+                mark.update(file_identity=[after.st_dev, after.st_ino], format_hint=format_hint(sample))
+            return mark
     except OSError:
         return None
     finally:
@@ -100,15 +123,20 @@ def entropy(sample):
                 for n in Counter(sample).values())
 
 
-def snapshot(root):
+def snapshot(root, blocks=False, context=False):
     result = {}
     for directory, _, files in os.walk(root, followlinks=False):
         for name in files:
             relative = str((Path(directory) / name).relative_to(root))
-            mark = fingerprint(root, relative, relative == CANARY)
+            mark = fingerprint(root, relative, relative == CANARY, blocks, context)
             if mark is not None:
                 result[relative] = mark
     return result
+
+
+def sample_options(cfg):
+    versions = cfg.get("shadow_detectors", (cfg.get("detector_version", "v1"),))
+    return {"blocks": any(version != "v1" for version in versions), "context": "v2.1" in versions}
 
 
 def load_baseline(cfg):
@@ -333,7 +361,7 @@ def initialize(cfg):
                 stream.write(os.urandom(64))
         elif fingerprint(root, CANARY, True) is None:
             raise ValueError("existing canary must be a readable regular file")
-        files = snapshot(root)
+        files = snapshot(root, **sample_options(cfg))
         if CANARY not in files:
             raise ValueError("could not baseline canary")
         temporary = state / (".baseline-" + uuid.uuid4().hex)
@@ -365,8 +393,15 @@ class Watcher:
         self.cfg = cfg
         self.auth = AuthMonitor(self.policy)
         self.auth_error = None
-        self.response = Response(cfg, lambda: transaction(state), SCRIPT, self.audit.attribute)
-        self.detector = Detector()
+        self.detector_version = cfg.get("detector_version", "v1")
+        self.detector = make_detector(self.detector_version)
+        self.shadow = None
+        if versions := cfg.get("shadow_detectors"):
+            from shadow import ShadowComparison
+            self.shadow = ShadowComparison(versions)
+        self.response = None if self.shadow is not None else Response(
+            cfg, lambda: transaction(state), SCRIPT, self.audit.attribute)
+        self.sample = sample_options(cfg)
         self.canary_bad = False
         with lock(state / "ledger.lock"):
             for _ in self.ledger.records():
@@ -381,13 +416,17 @@ class Watcher:
         return record["seq"]
 
     def incident(self, rule, evidence, **fields):
+        if self.shadow is not None:
+            raise ValueError("shadow comparison cannot create an actionable incident")
         incident_id = str(uuid.uuid4())
-        self.record("incident", id=incident_id, rule=rule, evidence=evidence, **fields)
+        self.record("incident", id=incident_id, rule=rule, evidence=evidence,
+                    detector_version=self.detector_version, **fields)
         if self.policy["mode"] == "enforce":
             try:
                 emit(self.response.contain(incident_id=incident_id, automatic=True))
             except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
-                self.record("response_skipped", incident_id=incident_id, reason=str(error))
+                self.record("response_skipped", incident_id=incident_id, reason=str(error),
+                            stage="attribution" if isinstance(error, AttributionError) else "response")
 
     def poll_auth(self):
         try:
@@ -410,7 +449,7 @@ class Watcher:
                               window_seconds=self.policy["ssh_window"],
                               threshold=self.policy["ssh_threshold"])
 
-    def handle(self, relative, operations, source, current):
+    def handle(self, relative, operations, source, current, flags=()):
         observed = time.time_ns()
         baseline = self.baseline.get(relative)
         delta = None
@@ -421,15 +460,19 @@ class Watcher:
         else:
             attribution = {"status": "missing", "reason": "operation time unknown"}
         detector_ns = time.monotonic_ns()
-        evidence = self.record("file", path=relative, operations=sorted(operations), detector_ns=detector_ns,
-                               source=source, observed_ns=observed, entropy_delta=delta,
-                               baseline=baseline, current=current, attribution=attribution)
-        if relative == CANARY:
+        row = dict(path=relative, operations=sorted(operations), detector_ns=detector_ns,
+                   source=source, observed_ns=observed, entropy_delta=delta,
+                   baseline=baseline, current=current, attribution=attribution, event_flags=sorted(flags))
+        evidence = self.record("file", **row)
+        if self.shadow is not None:
+            if comparison := self.shadow.observe(dict(row, seq=evidence)):
+                self.record("shadow_alerts", **comparison)
+        elif relative == CANARY:
             self.canary_bad, alerted = canary_transition(self.canary_bad, baseline, current)
             if alerted:
                 self.incident("canary_integrity", [evidence], path=relative)
         elif source == "inotify":
-            result = self.detector.add(detector_ns / 1e9, relative, operations, delta, evidence)
+            result = self.detector.observe(row, evidence)
             if result:
                 signals, records = result
                 self.incident("behavioral_correlation", records, signals=signals)
@@ -443,11 +486,11 @@ class Watcher:
         if not intact:
             self.record("coverage", reason="watched_root_replaced_or_removed")
             raise ValueError("watched root was replaced or removed")
-        actual = snapshot(self.root)
+        actual = snapshot(self.root, **self.sample)
         differences = {path for path in actual.keys() | self.known.keys()
                        if actual.get(path) != self.known.get(path)}
         if differences and reason == "periodic":
-            self.detector = Detector()
+            self.reset_detectors()
         if reason != "periodic" or differences:
             self.record("coverage", reason=reason, differing_paths=len(differences))
         for path in sorted(differences):
@@ -457,7 +500,7 @@ class Watcher:
     def event(self, raw, raw_path):
         flags = set(raw.decode("ascii").split(","))
         if flags & {"Q_OVERFLOW", "IN_Q_OVERFLOW"}:
-            self.detector = Detector()
+            self.reset_detectors()
             self.reconcile("inotify_queue_overflow")
             return
         path = Path(os.fsdecode(raw_path))
@@ -483,12 +526,17 @@ class Watcher:
             operations.add("attribute")
         if not operations:
             return
-        current = fingerprint(self.root, relative, relative == CANARY)
+        current = fingerprint(self.root, relative, relative == CANARY, **self.sample)
         if current is None:
             self.known.pop(relative, None)
         else:
             self.known[relative] = current
-        self.handle(relative, operations, "inotify", current)
+        self.handle(relative, operations, "inotify", current, flags)
+
+    def reset_detectors(self):
+        self.detector = make_detector(self.detector_version)
+        if self.shadow is not None:
+            self.shadow.reset()
 
     def run(self):
         if not shutil.which("inotifywait"):
@@ -546,6 +594,8 @@ class Watcher:
             finally:
                 child.terminate()
                 child.wait(timeout=5)
+                if self.shadow is not None:
+                    self.record("shadow_profile", **self.shadow.profile())
 
 
 def diagnostics(cfg):
@@ -609,6 +659,7 @@ def main():
     lab = commands.add_parser("lab")
     lab.add_argument("action", choices=["status", "worker"])
     lab.add_argument("--exercise", action="store_true")
+    lab.add_argument("--study-seed", type=int)
     from benchmark import add_arguments
     add_arguments(commands.add_parser("benchmark"))
     args = parser.parse_args()
@@ -618,6 +669,8 @@ def main():
         return
     if args.command == "lab" and args.exercise and args.action != "worker":
         parser.error("--exercise requires lab worker")
+    if args.command == "lab" and args.study_seed is not None and not args.exercise:
+        parser.error("--study-seed requires lab worker --exercise")
     diagnostic = args.command == "doctor" or (args.command == "lab" and args.action == "status")
     offline = args.command in {"timeline", "explain", "replay"} or (
         args.command == "verify" and args.incident is not None)
@@ -651,7 +704,7 @@ def main():
         elif args.command == "recover":
             emit(response.recover(str(args.id)))
         else:
-            register_worker(state, db, SCRIPT, config_path, cfg["root"] if args.exercise else None)
+            register_worker(state, db, SCRIPT, config_path, cfg["root"] if args.exercise else None, args.study_seed)
     elif args.command == "init":
         initialize(cfg)
     elif args.command == "watch":

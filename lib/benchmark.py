@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+import wave
 
 from detection import CANARY, VARIANTS
 from forensic import detector_fingerprint, digest, replay_alerts
@@ -73,27 +74,62 @@ def environment():
             "configuration_sha256": digest(NORMALIZED_CONFIG)}
 
 
-def seed_dataset(root, count, seed):
+def wave_bytes(rng, size):
+    output = io.BytesIO()
+    with wave.open(output, "wb") as stream:
+        stream.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
+        stream.writeframes(rng.randbytes(size - 44))
+    return output.getvalue()
+
+
+def seed_dataset(root, count, seed, profile=None):
     root.mkdir(mode=0o700)
     for name in ("backup", "copies"):
         (root / name).mkdir()
     rng = random.Random(seed)
-    files = [root / f"document-{index:02}.txt" for index in range(count)]
+    profile = profile or {}
+    suffix = profile.get("suffix", "txt")
+    directory = root / "workspace" if profile.get("nested") else root
+    if directory != root:
+        directory.mkdir()
+    alternate = root / "assets"
+    if profile.get("mixed_layout"):
+        alternate.mkdir()
+    files = [
+        (alternate / f"document-{index:02}.cache" if profile.get("mixed_layout") and index % 2
+         else directory / f"document-{index:02}.{suffix}") for index in range(count)
+    ]
     for file in files:
-        file.write_bytes(f"synthetic document {rng.getrandbits(64):016x}\n".encode() * 256)
+        token = f"{rng.getrandbits(64):016x}"
+        line = {"csv": f"row,{token}\n", "py": f"# synthetic module {token}\n",
+                "md": f"## Synthetic section {token}\n", "log": f"INFO fixture={token}\n"}.get(
+                    suffix, f"synthetic document {token}\n").encode()
+        size = profile.get("size", len(line) * 256)
+        if profile.get("wave"):
+            data = wave_bytes(rng, size)
+        elif profile.get("binary"):
+            data = rng.randbytes(size)
+        elif suffix == "json":
+            data = json.dumps({"fixture": token, "content": "x" * max(0, size - 48)}).encode().ljust(size)
+        else:
+            data = (line * (size // len(line) + 1))[:size]
+        file.write_bytes(data)
     # Populate the canary before init so even its baseline bytes are reproducible.
     (root / CANARY).write_bytes(rng.randbytes(64))
     return files, rng
 
 
-def workload(root, files, rng, name):
+def workload(root, files, rng, name, profile=None):
     """Return the expected multiset of filesystem notifications."""
     expected = Counter()
+    profile = profile or {}
 
     def mark(path, operation):
         expected[(str(path.relative_to(root)), operation)] += 1
 
-    if name == "canary":
+    if name == "idle":
+        time.sleep(profile["idle_seconds"])
+    elif name == "canary":
         target = root / CANARY
         target.write_bytes(rng.randbytes(64))
         mark(target, "write")
@@ -109,7 +145,9 @@ def workload(root, files, rng, name):
                     archive.addfile(member, stream)
         mark(target, "write")
     else:
-        for file in files:
+        if profile.get("shuffle"):
+            rng.shuffle(files)
+        for index, file in enumerate(files):
             target = file
             if name == "compress":
                 target = root / "backup" / (file.name + ".gz")
@@ -120,18 +158,66 @@ def workload(root, files, rng, name):
             elif name == "develop":
                 with file.open("ab") as stream:
                     stream.write(b"\n# synthetic development edit\n")
-            elif name == "entropy":
-                file.write_bytes(rng.randbytes(16384))
-            elif name == "mutate":
-                file.write_bytes(b"synthetic replacement\n" * 512)
+            elif name == "repack":
+                file.write_bytes(gzip.compress(file.read_bytes(), mtime=0))
+            elif name == "normalize":
+                size = file.stat().st_size
+                file.write_bytes((b"normalized fixture\n" * (size // 19 + 1))[:size])
+            elif name == "wave-refresh":
+                file.write_bytes(wave_bytes(rng, file.stat().st_size))
+            elif name in {"entropy", "sparse-entropy", "binary-patch"}:
+                size = profile.get("size", 16384)
+                if name in {"sparse-entropy", "binary-patch"}:
+                    with file.open("r+b") as stream:
+                        stream.seek(size // 4)
+                        stream.write(rng.randbytes(size // 2 if name == "sparse-entropy" else 64))
+                else:
+                    file.write_bytes(rng.randbytes(size))
+            elif name in {"rename-first", "rename-preserve"}:
+                target = file.with_suffix(".shifted")
+                file.rename(target)
+                mark(file, "rename")
+                mark(target, "rename")
+                target.write_bytes(target.read_bytes() if name == "rename-preserve" else rng.randbytes(profile["size"]))
+            elif name in {"mutate", "rename", "delete", "atomic", "atomic-save", "mixed-mutations"}:
+                line = b"synthetic replacement\n"
+                size = profile.get("size", len(line) * 512)
+                data = (line * (size // len(line) + 1))[:size]
+                if name in {"atomic", "atomic-save"}:
+                    target = file.with_name(file.name + profile.get("staging", ".swap"))
+                    target.write_bytes(rng.randbytes(profile["size"]) if name == "atomic" else data)
+                    target.replace(file)
+                    mark(target, "rename")
+                    mark(file, "rename")
+                    mark(target, "write")
+                    time.sleep(profile.get("delay", 0))
+                    continue
+                file.write_bytes(data)
+                if name == "delete" or (name == "mixed-mutations" and index % 3 == 0):
+                    file.unlink()
+                    mark(file, "delete")
+                    mark(file, "write")
+                    time.sleep(profile.get("delay", 0))
+                    continue
+                if name == "mixed-mutations" and index % 3 == 1:
+                    mark(file, "write")
+                    time.sleep(profile.get("delay", 0))
+                    continue
                 renamed = file.with_suffix(".changed")
                 file.rename(renamed)
                 mark(file, "rename")
                 mark(renamed, "rename")
-                renamed.unlink()
-                mark(renamed, "delete")
+                if name == "mutate":
+                    renamed.unlink()
+                    mark(renamed, "delete")
             else:
                 raise ValueError(f"unknown workload: {name}")
+            mark(target, "write")
+            if profile.get("delay"):
+                time.sleep(profile["delay"])
+        if profile.get("touch_canary"):
+            target = root / CANARY
+            target.write_bytes(rng.randbytes(64))
             mark(target, "write")
     return expected
 
@@ -142,10 +228,19 @@ def complete_rows(path):
 
 def wait_for(path, predicate, process):
     deadline = time.monotonic() + 12
-    while time.monotonic() < deadline and process.poll() is None:
-        if found := next((row for row in complete_rows(path) if predicate(row)), None):
-            return found
-        time.sleep(0.01)
+    with path.open("rb") as stream:
+        while time.monotonic() < deadline:
+            offset = stream.tell()
+            line = stream.readline()
+            if line.endswith(b"\n"):
+                row = json.loads(line)
+                if predicate(row):
+                    return row
+                continue
+            if process.poll() is not None:
+                break
+            stream.seek(offset)
+            time.sleep(0.01)
     raise TimeoutError("watcher stopped or timed out waiting for benchmark event")
 
 
@@ -159,22 +254,50 @@ def watcher_resources(pid, started_ns):
             "watcher_peak_rss_kib": int(peak.split()[1]), "watcher_elapsed_seconds": elapsed}
 
 
-def trial(scenario, seed, output):
+def trial(scenario, seed, output, observe=True):
     from sentinel import Ledger
 
     result = {"scenario": scenario["id"], "label": scenario["label"], "seed": seed}
-    if not shutil.which("inotifywait"):
+    if observe and not shutil.which("inotifywait"):
         return dict(result, status="skipped", reason="inotifywait unavailable")
     with tempfile.TemporaryDirectory(prefix="sentinel-benchmark-") as directory:
         lab = Path(directory)
         root = lab / "watched"
         state = lab / "state"
-        files, rng = seed_dataset(root, scenario["files"], seed)
-        result["dataset_sha256"] = digest({file.name: hashlib.sha256(file.read_bytes()).hexdigest()
-                                           for file in sorted(root.glob("*.txt")) + [root / CANARY]})
+        profile = scenario.get("profile", {})
+        independent = scenario.get("independent", False)
+        if independent:
+            from independent_workloads import IndependentWorkload
+            harness = IndependentWorkload(root, seed, scenario, output)
+            if harness.missing:
+                return dict(result, status="skipped", reason="missing tools: " + ", ".join(harness.missing))
+            result["dataset_sha256"] = harness.dataset_hash
+            execute_workload = harness.run
+        else:
+            files, rng = seed_dataset(root, scenario["files"], seed, profile)
+            result["dataset_sha256"] = digest({file.name: hashlib.sha256(file.read_bytes()).hexdigest()
+                                               for file in sorted(files) + [root / CANARY]})
+
+            def execute_workload():
+                return workload(root, files, rng, scenario["workload"], profile)
+
+        if not observe:
+            start, cpu = time.monotonic_ns(), time.process_time_ns()
+            expected = execute_workload()
+            return dict(result, status="ok", workload_duration_ns=time.monotonic_ns() - start,
+                        workload_cpu_ns=time.process_time_ns() - cpu, expected_count=sum(expected.values()))
         config = lab / "config.json"
+        comparison = scenario.get("detector_comparison", False)
+        versions = scenario.get("detector_versions", ("v1", "v2"))
+        live_version = versions[-1]
+        detector_config = {}
+        if independent:
+            detector_config["shadow_detectors"] = versions
+        elif comparison:
+            detector_config["detector_version"] = live_version
         config.write_text(json.dumps({"root": str(root), "state": str(state),
-                                      "audit_log": str(lab / "no-audit.log"), "policy": POLICY}))
+                                      "audit_log": str(lab / "no-audit.log"), "policy": POLICY,
+                                      **detector_config}))
         command = [str(REPO / "sentinel"), "--config", str(config)]
         stdout = output / "watch.jsonl"
         try:
@@ -184,11 +307,20 @@ def trial(scenario, seed, output):
                 with subprocess.Popen([*command, "watch"], stdout=stream, stderr=errors) as watcher:
                     try:
                         ready = wait_for(stdout, lambda row: row["kind"] == "watch_ready", watcher)
+                        if scenario.get("failure"):
+                            watcher.terminate()
+                            watcher.wait(timeout=5)
                         monotonic_start = time.monotonic_ns()
+                        cpu_start = time.process_time_ns()
                         start = time.time_ns()
-                        expected = workload(root, files, rng, scenario["workload"])
+                        expected = execute_workload()
                         end = time.time_ns()
                         duration = time.monotonic_ns() - monotonic_start
+                        cpu = time.process_time_ns() - cpu_start
+                        if scenario.get("failure"):
+                            return dict(result, status="inconclusive", reasons=["deliberate watcher shutdown"],
+                                        workload_duration_ns=duration, workload_cpu_ns=cpu,
+                                        expected_count=sum(expected.values()), observed_count=0)
                         (root / BARRIER).write_bytes(b"end")
                         barrier = wait_for(stdout, lambda row: row.get("path") == BARRIER
                                            and "write" in row["operations"], watcher)
@@ -213,15 +345,29 @@ def trial(scenario, seed, output):
         window = [row for row in rows if ready["seq"] < row["seq"] < barrier["seq"]]
         observed = Counter((row["path"], op) for row in window
                            if row["kind"] == "file" and row["source"] == "inotify" for op in row["operations"])
+        for path, op in expected:
+            if op == "write_or_rename":
+                observed[path, op] = observed[path, "write"] + observed[path, "rename"]
         lost = expected - observed
         loss_records = [row["seq"] for row in window if row["kind"] == "coverage" and
                         row["reason"] in {"inotify_queue_overflow", "periodic", "inotify_stream_closed"}]
+        if scenario.get("overhead"):
+            return dict(result, status="inconclusive" if lost or loss_records else "ok",
+                        reasons=["notification deficit or coverage reset"] if lost or loss_records else [],
+                        workload_duration_ns=duration, workload_cpu_ns=cpu, expected_count=sum(expected.values()),
+                        observed_count=sum((expected & observed).values()), event_drop_estimate=sum(lost.values()),
+                        observed_operations=sum(observed.values()),
+                        observed_operations_per_second=sum(observed.values()) * 1e9 / max(1, barrier["observed_ns"] - start),
+                        reconciliation_count=sum(row["kind"] == "coverage" and row["reason"] in {
+                            "periodic", "directory_topology_changed", "inotify_queue_overflow"} for row in window),
+                        coverage_records=loss_records, ledger_head=rows[-1]["hash"], **resources)
         session = next(row for row in rows if row["kind"] == "watch_session")
         by_seq = {row["seq"]: row for row in rows}
         variants = {}
-        for variant in VARIANTS:
+        for variant in versions if comparison else VARIANTS:
             cpu_start = time.process_time_ns()
-            alerts = list(replay_alerts(window, session, variant))
+            alerts = list(replay_alerts(window, session, version=variant) if comparison
+                          else replay_alerts(window, session, variant))
             cpu_ns = time.process_time_ns() - cpu_start
             first = by_seq[alerts[0]["trigger_seq"]]["observed_ns"] if alerts else None
             variants[variant] = {"alerts": alerts, "first_observed_latency_ns": first - start if first else None,
@@ -229,12 +375,30 @@ def trial(scenario, seed, output):
         recorded = [row for row in rows if row["kind"] == "incident" and row["evidence"]
                     and ready["seq"] < row["evidence"][-1] < barrier["seq"]]
         matches_live = [(row["rule"], row["evidence"]) for row in recorded] == [
-            (row["rule"], row["evidence"]) for row in variants["full"]["alerts"]]
+            (row["rule"], row["evidence"]) for row in variants[live_version if comparison else "full"]["alerts"]]
+        shadow = {}
+        if independent:
+            batches = [row for row in window if row["kind"] == "shadow_alerts"]
+            profiles = [row for row in rows if row["kind"] == "shadow_profile"]
+            if any(row["kind"] in {"incident", "containment_intent", "contained", "response_skipped", "recovered"}
+                   for row in rows):
+                raise ValueError("shadow comparison emitted a response-capable record")
+            matches_live = session.get("shadow_detectors") == versions and all(
+                [{"trigger_seq": row["trigger_seq"], **row["alerts"][version]} for row in batches
+                 if version in row["alerts"]] == variants[version]["alerts"] for version in versions)
+            shadow = {"shadow_alert_batches": len(batches),
+                      "shadow_disagreements": sum(not row["decision_agreement"] for row in batches),
+                      "shadow_profile": profiles[0] if len(profiles) == 1 else None,
+                      "audit_attribution": dict(Counter(row["attribution"]["status"] for row in window
+                                                       if row["kind"] == "file" and row["source"] == "inotify")),
+                      "commands_artifact": "commands.json"}
         reasons = []
         if lost or loss_records:
             reasons.append("missing expected notifications or coverage reset")
         if not matches_live:
             reasons.append("full replay diverged from live detector")
+        if independent and shadow["shadow_profile"] is None:
+            reasons.append("shadow resource profile missing")
         live_latency = recorded[0]["time_ns"] - start if recorded else None
         if abs(end - start - duration) > 100_000_000 or end < start or any(
                               value["first_observed_latency_ns"] is not None
@@ -251,7 +415,7 @@ def trial(scenario, seed, output):
                     expected_count=sum(expected.values()), observed_count=sum((expected & observed).values()),
                     event_drop_estimate=sum(lost.values()), coverage_records=loss_records, **resources,
                     live_latency_ns=live_latency,
-                    variants=variants, ledger_head=rows[-1]["hash"])
+                    variants=variants, ledger_head=rows[-1]["hash"], **shadow)
 
 
 def wilson(numerator, total):
@@ -360,6 +524,8 @@ def add_arguments(parser):
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="directory for benchmark artifacts")
     commands = parser.add_subparsers(dest="benchmark_command", required=True)
     commands.add_parser("list")
+    from research import add_arguments as add_research_arguments
+    add_research_arguments(commands)
     run = commands.add_parser("run")
     run.add_argument("scenario", help="scenario ID or all")
     run.add_argument("--split", choices=("calibration", "evaluation"), default="evaluation")
@@ -417,6 +583,10 @@ def save_run(directory, run):
 
 
 def execute(args):
+    if args.benchmark_command == "research":
+        from research import execute as execute_research
+        execute_research(args)
+        return
     data = manifest()
     command = args.benchmark_command
     if command == "list":

@@ -139,6 +139,25 @@ Raw ledgers, trial JSON, CSV tables, and the Markdown report are stored
 under the ignored `.sentinel-lab/benchmarks/` directory by default.
 [Replay architecture and benchmark methodology](docs/PHASE3.md)
 
+The research milestone adds a held-out accuracy corpus, matched overhead
+runs, and a separately authorized containment protocol.
+[Protocol, measured results, and reproduction commands](docs/RESEARCH.md)
+
+Detector v2 is available for observe-mode experiments through
+`"detector_version": "v2"` in the config. Use a separate state directory
+initialized with v2 to collect binary-replacement baseline summaries.
+V1 remains the default and the version used for live containment.
+[Detector design, held-out evaluation, and limitations](docs/DETECTOR_V2.md)
+
+The observe-only `"detector_version": "v2.1"` candidate adds ordered move
+lineage and file-header corroboration. Initialize a separate v2.1 baseline
+to collect the additional context. [Independent v1, v2, and v2.1 comparison](docs/DETECTOR_V21.md)
+
+Use `"shadow_detectors": ["v1", "v2", "v2.1"]` in a separate observe-only
+config to compare all three versions on one event stream. The independent
+workload protocol uses native Linux tools and disposable fixture data.
+[Shadow setup, reproducibility, and independent results](docs/INDEPENDENT_WORKLOADS.md)
+
 ## Development status
 
 | Area | Status |

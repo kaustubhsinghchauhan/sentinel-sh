@@ -355,3 +355,40 @@ ShellCheck, 9 Bats checks, 18 Python unit tests, both ordinary integration
 suites, and dedicated sshd configuration validation passed. Phase 3 is ready
 for review. The optional privileged benchmark was skipped in this session.
 [Architecture, methodology, and measured experiments](PHASE3.md)
+
+### Behavioral validation milestone
+
+The extended Phase 3 research suite evaluated 120 held-out malicious and 120
+held-out benign trials, with uncertainty reported at both trial and family
+levels. It measured observer overhead in matched arms and retained four
+deliberate watcher-exit fault cases. The 30-pair privileged auditd study is
+reviewable and opt-in. No paired containment measurements were collected in
+this session. Phase 4 remains outside this milestone.
+[Research protocol, observed results, and limitations](RESEARCH.md)
+
+### Detector v2 validation milestone
+
+V2 is opt-in for observe mode. It adds temporal replacement context,
+distinct sampled-content changes, and sparse accumulation. V1 and its
+existing response authorization remain the default. V2 incidents cannot
+authorize response. The historical v1 detection results and containment
+measurements remain unchanged.
+[Audit, frozen protocol, results, and release limitations](DETECTOR_V2.md)
+
+### Detector v2.1 validation milestone
+
+V2.1 is an opt-in observe-only candidate. A separate 120-trial corpus
+compared all three versioned detectors on the same traces. The study
+found gains in ordered rename-before-write and typed two-target rewrites,
+alongside regressions on opaque homogeneous rewrites and benign header
+loss. The paired family intervals do not support promotion of the
+detector default. [V2.1 design, independent evaluation, and recommendation](DETECTOR_V21.md)
+
+### Independent workload and shadow validation
+
+All three frozen versions ran together in a filesystem-only shadow observer
+on 56 new trials. The independent protocol used real Linux tools and
+synthetic fixture inputs. All three versions matched offline replay, and the
+observer emitted no actionable incidents. V2 and v2.1 remain observe-only.
+The new evidence is separate from prior calibration and synthetic studies.
+[Workloads, results, and audit boundary](INDEPENDENT_WORKLOADS.md)

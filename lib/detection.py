@@ -4,6 +4,7 @@ import math
 
 CANARY = ".sentinel-canary"
 VARIANTS = ("canary-only", "file-rate-only", "canary-plus-entropy", "full")
+DETECTOR_VERSIONS = ("v1", "v2", "v2.1")
 
 
 def behavioral_matches(variant, writes, entropy_rises, mutation_paths):
@@ -43,6 +44,22 @@ class Detector:
             self.last_alert = now
             return signals, [record for _, _, _, _, record in self.window]
         return None
+
+    def observe(self, row, evidence):
+        return self.add(row["detector_ns"] / 1e9, row["path"], set(row["operations"]),
+                        row["entropy_delta"], evidence)
+
+
+def make_detector(version="v1", variant="full"):
+    if version == "v1":
+        return Detector(variant)
+    if version == "v2" and variant == "full":
+        from detection_v2 import DetectorV2
+        return DetectorV2()
+    if version == "v2.1" and variant == "full":
+        from detection_v21 import DetectorV21
+        return DetectorV21()
+    raise ValueError(f"unsupported detector {version}/{variant}")
 
 
 def canary_transition(previous, baseline, current):

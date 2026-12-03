@@ -15,6 +15,8 @@ class Unit(unittest.TestCase):
     def test_reported_overflow_resets_correlation_and_requests_reconciliation(self):
         watcher = Watcher.__new__(Watcher)
         watcher.detector = Detector()
+        watcher.detector_version = "v1"
+        watcher.shadow = None
         watcher.detector.add(0, "previous", {"write"}, 6, 1)
         watcher.reconcile = Mock()
         watcher.event(b"Q_OVERFLOW", b"")

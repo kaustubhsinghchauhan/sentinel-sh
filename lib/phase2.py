@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import random
 import signal
 import stat
 import subprocess
@@ -81,8 +82,13 @@ def private_state(state):
         raise ValueError("response requires a state directory owned by the operator with mode 0700")
 
 
-def register_worker(state, transaction, script, config_path, root=None):
+def register_worker(state, transaction, script, config_path, root=None, study_seed=None):
     private_state(state)
+    if study_seed is not None:
+        if (root is None or root.name != "watched" or not root.parent.name.startswith("sentinel-containment-")
+                or state != root.parent / "state" or not 0 <= study_seed <= 2**32 - 1):
+            raise ValueError("study workers require a private containment fixture")
+        private_state(root.parent)
     fixture = None
     if root is not None:
         fixture = root / (".sentinel-fixture-" + uuid.uuid4().hex)
@@ -95,11 +101,17 @@ def register_worker(state, transaction, script, config_path, root=None):
     if fixture is not None:
         # Let audit distinguish the worker's start time and inotify attach to the fixture.
         time.sleep(2)
-        for i in range(8):
+        rng = random.Random(study_seed) if study_seed is not None else None
+        for i in range(32 if rng is not None else 8):
             initial = fixture / f"fixture-{i}"
             with initial.open("xb") as stream:
-                stream.write(b"synthetic Sentinel fixture\n" * 32)
+                line = b"synthetic Sentinel fixture\n"
+                stream.write(line * (rng.randint(40, 450) if rng is not None else 32))
             initial.rename(fixture / f"renamed-{i}")
+            if rng is not None:
+                time.sleep(rng.uniform(0.025, 0.045))
+        if rng is not None:
+            print(json.dumps({"study_complete": True, "seed": study_seed}), flush=True)
     while True:
         signal.pause()
 
@@ -122,7 +134,9 @@ def exact_worker(identity, records, script):
         command = command[2:]
     elif command and command[0].startswith(b"--config="):
         command = command[1:]
-    return command in ([b"lab", b"worker"], [b"lab", b"worker", b"--exercise"])
+    return (command in ([b"lab", b"worker"], [b"lab", b"worker", b"--exercise"])
+            or (len(command) == 5 and command[:4] == [b"lab", b"worker", b"--exercise", b"--study-seed"]
+                and command[4].isdigit() and len(command[4]) <= 10 and int(command[4]) <= 2**32 - 1))
 
 
 def exclusive_cgroup(configured, pid=None):
@@ -336,6 +350,10 @@ def nft_transaction(command, fd, table, action, policy, recover):
                    check=True, timeout=5, pass_fds=(fd,))
 
 
+class AttributionError(ValueError):
+    """Response was refused because process evidence did not qualify."""
+
+
 class Response:
     def __init__(self, cfg, transaction, script, attribute):
         self.cfg = cfg
@@ -357,31 +375,31 @@ class Response:
             ledger.append("attribution_recheck", incident_id=incident_id,
                           evidence_seq=record["seq"], attribution=fresh)
             if "ambiguous" in {original["status"], fresh["status"]}:
-                raise ValueError("ambiguous process attribution in behavioral incident")
+                raise AttributionError("ambiguous process attribution in behavioral incident")
             if original["status"] == "verified" and (
                     fresh["status"] != "verified" or fresh["identity"] != original["identity"]):
-                raise ValueError("previously verified process attribution is stale or changed")
+                raise AttributionError("previously verified process attribution is stale or changed")
             if (fresh["status"] != "verified" or original["status"] == "stale"
                     or not {"rename", "delete"}.intersection(record["operations"])):
                 continue
             identity = identity_key(fresh["identity"])
             groups[tuple(sorted(identity.items()))].append((path, record, fresh["candidates"]))
         if len(groups) > 1:
-            raise ValueError("multiple verified process identities in behavioral incident")
+            raise AttributionError("multiple verified process identities in behavioral incident")
         if not groups:
-            raise ValueError("insufficient verified behavioral attribution: no verified mutations")
+            raise AttributionError("insufficient verified behavioral attribution: no verified mutations")
         key, matches = next(iter(groups.items()))
         identity = dict(key)
         live = process_identity(identity["pid"])
         if identity_key(live) != identity or not exact_worker(live, records, self.script):
-            raise ValueError("verified process is stale or outside the registered worker scope")
+            raise AttributionError("verified process is stale or outside the registered worker scope")
         fixtures = {Path(r["fixture"]) for r in records if r["kind"] == "worker"
                     and r["identity"] == identity and r["script"] == str(self.script)
                     and r.get("fixture")}
         paths, events, qualifying = set(), set(), []
         for path, record, candidates in matches:
             if path.parent not in fixtures or path.parent.parent != self.cfg["root"]:
-                raise ValueError("verified mutation is outside the registered lab fixture")
+                raise AttributionError("verified mutation is outside the registered lab fixture")
             if path in paths:
                 continue
             for candidate in candidates:
@@ -393,11 +411,13 @@ class Response:
                                        "serial": event[1]})
                     break
         if len(qualifying) < minimum:
-            raise ValueError(f"insufficient verified behavioral attribution: {len(qualifying)} of {minimum} mutations")
+            raise AttributionError(f"insufficient verified behavioral attribution: {len(qualifying)} of {minimum} mutations")
         return identity, {"reason": "distinct verified mutations in registered lab fixture",
                           "minimum": minimum, "qualifying_evidence": qualifying}
 
     def contain(self, incident_id=None, pid=None, automatic=False):
+        if self.cfg.get("shadow_detectors"):
+            raise ValueError("shadow comparison cannot authorize response")
         private_state(self.cfg["state"])
         mode = self.policy["mode"]
         if mode == "observe" or (automatic and mode != "enforce"):
@@ -417,6 +437,8 @@ class Response:
                                  and r["id"] == incident_id), None)
                 if not incident or not 0 <= time.time_ns() - incident["time_ns"] <= 10_000_000_000:
                     raise ValueError("incident is absent or stale")
+                if incident.get("detector_version", "v1") != "v1":
+                    raise ValueError("incidents from non-v1 detectors are observe-only")
                 references = set(incident["evidence"])
                 evidence = [r for r in records if r["seq"] in references]
                 if not evidence or len(evidence) != len(references):
@@ -433,9 +455,9 @@ class Response:
                                "expires_ns": time.time_ns() + self.policy["block_seconds"] * 10**9}
                 else:
                     if self.cfg["audit_log"] != AUDIT_LOG:
-                        raise ValueError("process response requires the system audit log")
+                        raise AttributionError("process response requires the system audit log")
                     if any(r["kind"] != "file" or r["source"] != "inotify" for r in evidence):
-                        raise ValueError("process response requires live filesystem evidence")
+                        raise AttributionError("process response requires live filesystem evidence")
                     if automatic and incident["rule"] == "behavioral_correlation":
                         identity, decision = self.behavioral_evidence(incident_id, evidence, records, ledger)
                         if time.time_ns() - incident["time_ns"] > 10_000_000_000:
@@ -480,7 +502,7 @@ class Response:
     def recheck_identity(self, incident_id, evidence, ledger):
         attributions = [r.get("attribution", {}) for r in evidence]
         if any(a.get("status") in {"ambiguous", "stale", "unavailable"} for a in attributions):
-            raise ValueError("process attribution is ambiguous, stale or unavailable")
+            raise AttributionError("process attribution is ambiguous, stale or unavailable")
         # Audit records can reach disk after inotify reports the operation.
         time.sleep(0.15)
         identities = []
@@ -491,10 +513,10 @@ class Response:
                           evidence_seq=record["seq"], attribution=fresh)
             if (fresh["status"] != "verified" or (original["status"] == "verified"
                     and original["identity"] != fresh["identity"])):
-                raise ValueError("process attribution remains unverified or changed")
+                raise AttributionError("process attribution remains unverified or changed")
             identities.append(fresh["identity"])
         if any(identity != identities[0] for identity in identities):
-            raise ValueError("multiple process identities in incident evidence")
+            raise AttributionError("multiple process identities in incident evidence")
         return identities[0]
 
     @staticmethod
@@ -507,6 +529,8 @@ class Response:
                    for r in records)
 
     def recover(self, action_id):
+        if self.cfg.get("shadow_detectors"):
+            raise ValueError("shadow comparison cannot authorize response")
         private_state(self.cfg["state"])
         with self.transaction() as (records, ledger):
             for record in records:

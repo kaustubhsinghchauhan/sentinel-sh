@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "accuracy": {
+    "seed_bases": {"calibration": 2100100, "evaluation": 5909100},
+    "draws": {"calibration": 4, "evaluation": 8},
+    "families": {
+      "calibration": [
+        ["dev-editor-batch", "benign", "atomic-save", "md", 7, 13, 1200, 4000, 8, 24, "text"],
+        ["dev-asset-patches", "benign", "binary-patch", "bin", 7, 12, 12000, 24000, 0, 12, "binary"],
+        ["dev-binary-refresh", "benign", "entropy", "pak", 4, 9, 6000, 18000, 0, 16, "binary"],
+        ["dev-snapshot-copy", "benign", "backup", "json", 8, 12, 1400, 4300, 0, 8, "text"],
+        ["dev-configuration-cleanup", "benign", "normalize", "ini", 6, 9, 650, 2400, 0, 8, "text"],
+        ["dev-small-encoded-export", "benign", "entropy", "dat", 2, 2, 3000, 9000, 35, 120, "text"],
+        ["dev-binary-overwrite", "malicious", "entropy", "bin", 7, 13, 7000, 16000, 0, 14, "binary"],
+        ["dev-few-targets", "malicious", "entropy", "txt", 2, 5, 3000, 9000, 70, 200, "text"],
+        ["dev-atomic-replacement", "malicious", "atomic", "csv", 6, 12, 1200, 5000, 0, 12, "text"],
+        ["dev-write-rename", "malicious", "rename", "dat", 7, 12, 2500, 8000, 0, 14, "text"],
+        ["dev-canary", "malicious", "canary", "md", 5, 9, 1200, 3500, 0, 0, "text"]
+      ],
+      "evaluation": [
+        ["held-format-on-save", "benign", "atomic-save", "toml", 8, 13, 810, 2600, 2, 31, "text"],
+        ["held-workspace-reformat", "benign", "atomic-save", "py", 14, 22, 720, 4900, 0, 7, "text"],
+        ["held-index-header-patch", "benign", "binary-patch", "idx", 8, 15, 4100, 13300, 3, 17, "binary"],
+        ["held-text-in-place-cleanup", "benign", "normalize", "cfg", 9, 16, 520, 3600, 12, 29, "text"],
+        ["held-cache-repack", "benign", "repack", "cache", 5, 12, 2800, 12400, 0, 15, "text"],
+        ["held-generated-asset-refresh", "benign", "entropy", "asset", 7, 11, 8400, 33500, 20, 65, "binary"],
+        ["held-export-archive", "benign", "archive", "json", 9, 19, 1200, 9900, 0, 0, "text"],
+        ["held-build-source-updates", "benign", "develop", "js", 13, 23, 1150, 4800, 7, 16, "text"],
+        ["held-rotating-copy", "benign", "copy", "par", 11, 20, 9200, 29000, 0, 11, "binary"],
+        ["held-index-binary-replace", "malicious", "entropy", "db", 8, 14, 13200, 49800, 12, 58, "binary"],
+        ["held-targeted-spaced", "malicious", "entropy", "ini", 3, 3, 1020, 5100, 2600, 2900, "text"],
+        ["held-two-file-replace", "malicious", "entropy", "rst", 2, 2, 3100, 9800, 52, 130, "text"],
+        ["held-stage-and-replace", "malicious", "atomic", "json", 7, 13, 670, 8600, 6, 25, "text"],
+        ["held-role-mixed-mutations", "malicious", "mixed-mutations", "conf", 12, 20, 2500, 9700, 5, 21, "text"],
+        ["held-rename-before-overwrite", "malicious", "rename-first", "csv", 7, 16, 3300, 10600, 0, 19, "text"],
+        ["held-partial-segment-overwrite", "malicious", "sparse-entropy", "md", 5, 12, 3800, 15000, 22, 70, "text"],
+        ["held-canary-after-payload", "malicious", "entropy", "log", 4, 8, 2600, 19000, 14, 50, "canary"],
+        ["held-write-delete-sweep", "malicious", "delete", "txt", 8, 17, 4400, 16000, 4, 13, "text"]
+      ]
+    }
+  }
+}

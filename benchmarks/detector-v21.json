@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "accuracy": {
+    "detector_versions": ["v1", "v2", "v2.1"],
+    "seed_bases": {"calibration": 3114100, "evaluation": 8675300},
+    "draws": {"calibration": 4, "evaluation": 6},
+    "families": {
+      "calibration": [
+        ["dev-shift-then-edit", "malicious", "rename-first", "conf", 8, 11, 2700, 6500, 4, 18, "text"],
+        ["dev-pair-wave-header-loss", "malicious", "entropy", "wav", 2, 2, 7500, 15000, 35, 90, "wave"],
+        ["dev-two-opaque-writes", "malicious", "entropy", "txt", 2, 2, 3200, 8300, 45, 105, "text"],
+        ["dev-cross-folder-rewrite", "malicious", "entropy", "pak", 8, 12, 6500, 19000, 3, 12, "mixed-binary"],
+        ["dev-gzip-name-atomic", "malicious", "atomic", "log", 7, 11, 1800, 7500, 6, 25, "text"],
+        ["dev-destructive-shifts", "malicious", "mixed-mutations", "cfg", 12, 17, 2700, 9400, 2, 13, "text"],
+        ["dev-fresh-pcm-samples", "benign", "wave-refresh", "wav", 7, 11, 8000, 24000, 10, 25, "wave"],
+        ["dev-package-cache-refresh", "benign", "entropy", "opaque", 6, 12, 8100, 29400, 12, 39, "binary"],
+        ["dev-opaque-mixed-rebuild", "benign", "entropy", "dat", 6, 9, 5600, 13700, 0, 8, "mixed-binary"],
+        ["dev-pcm-export-in-place", "benign", "entropy", "wav", 2, 2, 8000, 17000, 24, 61, "wave"],
+        ["dev-editor-buffer-commit", "benign", "atomic-save", "ini", 8, 13, 900, 4300, 4, 25, "text"],
+        ["dev-relocate-stable-documents", "benign", "rename-preserve", "csv", 9, 13, 2600, 8800, 5, 18, "text"]
+      ],
+      "evaluation": [
+        ["independent-shift-rewrite-sweep", "malicious", "rename-first", "rst", 10, 15, 1800, 7800, 1, 23, "text"],
+        ["independent-two-wave-targets", "malicious", "entropy", "wave", 2, 2, 8650, 27400, 120, 320, "wave"],
+        ["independent-two-untyped-targets", "malicious", "entropy", "data", 2, 2, 720, 4600, 70, 260, "text"],
+        ["independent-homogeneous-page-rewrite", "malicious", "entropy", "pages", 8, 16, 10100, 47100, 9, 43, "binary"],
+        ["independent-cross-tree-page-rewrite", "malicious", "entropy", "store", 7, 13, 9300, 25700, 9, 34, "mixed-binary"],
+        ["independent-atomic-config-replace", "malicious", "atomic", "toml", 9, 14, 1450, 10300, 4, 13, "text"],
+        ["independent-paced-text-targets", "malicious", "entropy", "md", 3, 4, 2900, 8300, 630, 1100, "text"],
+        ["independent-incidence-mixed-damage", "malicious", "mixed-mutations", "js", 15, 21, 1300, 8100, 3, 20, "text"],
+        ["independent-file-slice-overwrite", "malicious", "sparse-entropy", "ini", 5, 13, 4300, 21100, 19, 79, "text"],
+        ["independent-canary-with-payload", "malicious", "entropy", "rst", 3, 7, 2300, 6100, 20, 60, "canary"],
+        ["independent-voice-track-batch", "benign", "wave-refresh", "wave", 9, 14, 12700, 35800, 8, 29, "wave"],
+        ["independent-opaque-index-refresh", "benign", "entropy", "index", 8, 14, 12500, 38300, 6, 29, "binary"],
+        ["independent-mixed-library-regenerate", "benign", "entropy", "libdata", 6, 11, 5700, 23300, 10, 25, "mixed-binary"],
+        ["independent-two-valid-wave-edits", "benign", "wave-refresh", "pcm", 2, 2, 5400, 15200, 120, 350, "wave"],
+        ["independent-raw-audio-migration", "benign", "entropy", "wave", 2, 2, 6200, 22000, 15, 55, "wave"],
+        ["independent-editor-swap-series", "benign", "atomic-save", "conf", 11, 19, 760, 3900, 3, 24, "text"],
+        ["independent-move-and-touch", "benign", "rename-preserve", "json", 9, 15, 1700, 8200, 5, 21, "text"],
+        ["independent-binary-index-correction", "benign", "binary-patch", "index", 9, 16, 8200, 29000, 4, 23, "binary"],
+        ["independent-inplace-log-repack", "benign", "repack", "log", 8, 16, 2100, 13300, 8, 24, "text"],
+        ["independent-export-doc-bundle", "benign", "archive", "md", 8, 19, 3100, 14700, 0, 0, "text"]
+      ]
+    }
+  }
+}
