@@ -1,5 +1,6 @@
 """Response tests use only registered workers and a dedicated temporary directory."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -144,6 +145,21 @@ def live_behavior(lab, metrics_json=False, synthetic_dataset=False):
                         outcome = wait_for(log, lambda event: (
                             event["kind"] == "contained" and event["action"]["incident_id"] == incident_id
                             or event["kind"] == "response_skipped" and event["incident_id"] == incident_id))
+                        if metrics_json and outcome["kind"] != "contained":
+                            detail = run("inspect", incident_id)
+                            observed = [event for line in log.read_bytes().split(b"\n")[:-1]
+                                        if (event := json.loads(line))["kind"] == "file"
+                                        and event["source"] == "inotify"]
+                            rechecks = [row["attribution"] for row in detail["response"]
+                                        if row["kind"] == "attribution_recheck"]
+                            matched = {(c["audit_time"], c["serial"]) for result in rechecks
+                                       for c in result["candidates"] if c["operation_match"]}
+                            print(json.dumps({"outcome": outcome, "worker": identity,
+                                              "inotify_observations_at_capture": len(observed),
+                                              "incident_evidence_count": len(detail["evidence"]),
+                                              "recheck_statuses": Counter(result["status"] for result in rechecks),
+                                              "distinct_operation_matching_audit_events": len(matched),
+                                              "evidence": detail, "ledger": run("verify")}), flush=True)
                         assert outcome["kind"] == "contained", outcome
                         action = outcome["action"]
                         assert action["automatic"] and action["identity"] == identity

@@ -110,20 +110,29 @@ def exercise_fixture(fixture, study_seed):
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("worker fixture must be private and operator-owned")
-        # Let audit distinguish the worker's start time and inotify attach to the fixture.
-        time.sleep(2)
-        rng = random.Random(study_seed) if study_seed is not None else None
-        for i in range(32 if rng is not None else 8):
-            initial = f"fixture-{i}"
-            leaf = os.open(initial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
-            with os.fdopen(leaf, "wb") as stream:
-                line = b"synthetic Sentinel fixture\n"
-                stream.write(line * (rng.randint(40, 450) if rng is not None else 32))
-            os.rename(initial, f"renamed-{i}", src_dir_fd=fd, dst_dir_fd=fd)
+        original_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # Pin the working directory so audit can resolve relative rename endpoints.
+            os.fchdir(fd)
+            # Let audit distinguish the worker's start time and inotify attach to the fixture.
+            time.sleep(2)
+            rng = random.Random(study_seed) if study_seed is not None else None
+            for i in range(32 if rng is not None else 8):
+                initial = f"fixture-{i}"
+                leaf = os.open(initial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+                with os.fdopen(leaf, "wb") as stream:
+                    line = b"synthetic Sentinel fixture\n"
+                    stream.write(line * (rng.randint(40, 450) if rng is not None else 32))
+                os.rename(initial, f"renamed-{i}")
+                if rng is not None:
+                    time.sleep(rng.uniform(0.025, 0.045))
             if rng is not None:
-                time.sleep(rng.uniform(0.025, 0.045))
-        if rng is not None:
-            print(json.dumps({"study_complete": True, "seed": study_seed}), flush=True)
+                print(json.dumps({"study_complete": True, "seed": study_seed}), flush=True)
+        finally:
+            try:
+                os.fchdir(original_cwd)
+            finally:
+                os.close(original_cwd)
     finally:
         os.close(fd)
 

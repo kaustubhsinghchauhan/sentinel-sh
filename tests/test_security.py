@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -114,8 +115,20 @@ class Security(unittest.TestCase):
                 fixture.rename(moved)
                 fixture.mkdir(mode=0o700)
 
-            with patch("phase2.time.sleep", side_effect=replace_path):
+            cwd = Path.cwd()
+            rename = os.rename
+            calls = []
+
+            def observe_rename(source, destination, **kwargs):
+                if source == "fixture-0":
+                    calls.append((Path.cwd(), kwargs))
+                return rename(source, destination, **kwargs)
+
+            with (patch("phase2.time.sleep", side_effect=replace_path),
+                  patch("phase2.os.rename", side_effect=observe_rename)):
                 exercise_fixture(fixture, None)
+            self.assertEqual(calls, [(moved, {})])
+            self.assertEqual(Path.cwd(), cwd)
             self.assertEqual(list(fixture.iterdir()), [])
             self.assertEqual(len(list(moved.iterdir())), 8)
 
@@ -137,6 +150,43 @@ class Security(unittest.TestCase):
                 "name": f"owner_{action_id.hex}", "table": table, "family": "inet"}}]})
             nft_transaction(["nft"], 4, table, action, policy, recover=True)
             self.assertEqual(run.call_args.kwargs["input"], "delete table inet handle 123\n")
+
+    def test_nft_refuses_lookalike_and_misplaced_ownership_markers(self):
+        action_id = uuid.uuid4()
+        table = f"sentinel_{action_id.hex}"
+        marker = f"owner_{action_id.hex}"
+        entry = {"table": {"name": table, "family": "inet", "handle": 123}}
+        chain = {"name": marker, "table": table, "family": "inet"}
+        for changes in ({"name": marker + "_forged"}, {"table": "other"}, {"family": "ip"}):
+            with self.subTest(changes=changes), patch("phase2.subprocess.run") as run:
+                run.return_value.stdout = json.dumps({"nftables": [entry, {"chain": chain | changes}]})
+                with self.assertRaisesRegex(ValueError, "ownership"):
+                    nft_transaction(["nft"], 4, table, {"id": str(action_id)}, {}, recover=True)
+                self.assertEqual(run.call_count, 2)
+                self.assertTrue(all("input" not in call.kwargs for call in run.call_args_list))
+
+    def test_nft_install_failure_propagates_and_missing_table_recovery_is_read_only(self):
+        action_id = uuid.uuid4()
+        table = f"sentinel_{action_id.hex}"
+        action = {"id": str(action_id), "source_ip": "192.168.10.2"}
+        policy = {"block_seconds": 5, "ssh_port": 2222}
+        error = subprocess.CalledProcessError(1, ["nft"], stderr="File exists")
+        with patch("phase2.subprocess.run", side_effect=error) as run:
+            with self.assertRaisesRegex(ValueError, "protected source"):
+                nft_transaction(["nft"], 4, table, action | {"source_ip": "127.0.0.1"}, policy, False)
+            run.assert_not_called()
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                nft_transaction(["nft"], 4, table, action, policy, False)
+            self.assertIs(failure.exception, error)
+            run.assert_called_once()
+            batch = run.call_args.kwargs["input"].splitlines()
+            self.assertEqual(batch[0], f"create table inet {table}")
+            self.assertTrue(batch[-1].endswith("dport 2222 drop"))
+        with patch("phase2.subprocess.run") as run:
+            run.return_value.stdout = '{"nftables":[]}'
+            nft_transaction(["nft"], 4, table, action, policy, True)
+            run.assert_called_once()
+            self.assertNotIn("input", run.call_args.kwargs)
 
     def test_terminal_report_escapes_control_characters(self):
         output = human_report("timeline", {"incident_id": "test", "events": [

@@ -117,6 +117,7 @@ class Phase2(unittest.TestCase):
                 (56, "openat", "80241", "NORMAL", "write", "candidate"),
                 (56, "openat", "80000", "NORMAL", "write", "candidate"),
                 (276, "renameat2", "ffffffffffffff9c", "CREATE", "rename", "verified"),
+                (38, "renameat", "ffffffffffffff9c", "CREATE", "rename", "verified"),
                 (38, "renameat", "3", "CREATE", "rename", "candidate"),
                 (35, "unlinkat", "0", "DELETE", "delete", "verified"),
                 (35, "unlinkat", "0", "PARENT", "delete", "missing"),
@@ -138,6 +139,11 @@ class Phase2(unittest.TestCase):
                         result = audit.attribute(Path("/watched/fixture"), now, {operation})
                         self.assertEqual(audit.attribute(Path("/watched/other"), now, {operation})["status"],
                                          "missing")
+                        if name == "renameat" and a2 == "3":
+                            log.write_text(log.read_text().replace('cwd="/watched"', 'cwd="/checkout"')
+                                           .replace('a0=ffffffffffffff9c', 'a0=3'))
+                            self.assertEqual(audit.attribute(Path("/watched/fixture"), now, {operation})["status"],
+                                             "missing")
                         if expected == "verified":
                             with log.open("ab") as stream:
                                 stream.write(b"type=SYSCALL")
