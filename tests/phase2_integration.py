@@ -85,6 +85,7 @@ def exercise(lab):
         wait_for(output, lambda event: event["kind"] == "network_indicator")
         ssh = wait_for(output, lambda event: event.get("rule") == "ssh_brute_force")
         assert ssh["source_ip"] == "192.0.2.9"
+        assert run("replay", ssh["id"], "--json")["status"] == "matched"
         assert len(run("inspect", ssh["id"])["evidence"]) == 3
         wait_for(output, lambda event: event.get("incident_id") == ssh["id"]
                  and event["kind"] == "response_skipped")
@@ -109,10 +110,15 @@ def exercise(lab):
             worker.wait(timeout=10)
 
 
-def live_behavior(lab):
+def live_behavior(lab, metrics_json=False, synthetic_dataset=False):
     root = lab / "watched"
-    dataset = SENTINEL.parent / ".sentinel-lab" / "dataset"
-    shutil.copytree(dataset, root, ignore=shutil.ignore_patterns(".sentinel-canary"))
+    if synthetic_dataset:
+        root.mkdir(mode=0o700)
+        for index in range(8):
+            (root / f"document-{index}.txt").write_bytes(b"synthetic response fixture\n" * 256)
+    else:
+        dataset = SENTINEL.parent / ".sentinel-lab" / "dataset"
+        shutil.copytree(dataset, root, ignore=shutil.ignore_patterns(".sentinel-canary"))
     cfg = lab / "config.json"
     cfg.write_text(json.dumps({"root": str(root), "state": str(lab / "state"),
                                "policy": {"mode": "enforce", "behavioral_min_mutations": 3}}))
@@ -152,10 +158,19 @@ def live_behavior(lab):
                         assert "State:\tT" not in status.read_text()
                         assert run("status")["pending_recovery"] == [] and run("verify")["verified"]
                         first_event = min(r["observed_ns"] for r in detail["evidence"])
-                        print(f"Detection from first observed event: {(incident['time_ns'] - first_event) / 1e6:.3f} ms")
-                        print(f"Incident to confirmed stop: {(outcome['time_ns'] - incident['time_ns']) / 1e6:.3f} ms")
-                        print(f"Stop actuation: {outcome['latency_ns'] / 1e6:.3f} ms")
-                        print(f"Recovery actuation: {recovered['latency_ns'] / 1e6:.3f} ms")
+                        measurements = {
+                            "Detection from first observed event": incident["time_ns"] - first_event,
+                            "Incident to confirmed stop": outcome["time_ns"] - incident["time_ns"],
+                            "Stop actuation": outcome["latency_ns"],
+                            "Recovery actuation": recovered["latency_ns"],
+                        }
+                        if metrics_json:
+                            print(json.dumps({"timings_ns": measurements, "incident_id": incident_id,
+                                              "action_id": action["id"], "evidence": detail,
+                                              "recovery": recovered, "ledger": run("verify")}))
+                        else:
+                            for label, latency in measurements.items():
+                                print(f"{label}: {latency / 1e6:.3f} ms")
                     finally:
                         if worker.poll() is None:
                             worker.send_signal(signal.SIGCONT)
@@ -169,8 +184,15 @@ def live_behavior(lab):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--live-behavior", action="store_true")
+    parser.add_argument("--metrics-json", action="store_true")
+    parser.add_argument("--synthetic-dataset", action="store_true")
     args = parser.parse_args()
+    if (args.metrics_json or args.synthetic_dataset) and not args.live_behavior:
+        parser.error("--metrics-json and --synthetic-dataset require --live-behavior")
     with tempfile.TemporaryDirectory(prefix="sentinel-phase2-") as folder:
         path = Path(folder)
         assert path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o777 == 0o700
-        (live_behavior if args.live_behavior else exercise)(path)
+        if args.live_behavior:
+            live_behavior(path, args.metrics_json, args.synthetic_dataset)
+        else:
+            exercise(path)

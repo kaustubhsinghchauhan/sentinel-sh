@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "seeds": {"calibration": [11, 19], "evaluation": [101, 103, 107]},
+  "scenarios": [
+    {"id": "canary-touch", "label": "malicious", "workload": "canary", "files": 8},
+    {"id": "entropy-burst", "label": "malicious", "workload": "entropy", "files": 8},
+    {"id": "mutation-burst", "label": "malicious", "workload": "mutate", "files": 8},
+    {"id": "compression", "label": "benign", "workload": "compress", "files": 8},
+    {"id": "backups", "label": "benign", "workload": "backup", "files": 8},
+    {"id": "archive", "label": "benign", "workload": "archive", "files": 8},
+    {"id": "copy", "label": "benign", "workload": "copy", "files": 8},
+    {"id": "development", "label": "benign", "workload": "develop", "files": 8}
+  ]
+}

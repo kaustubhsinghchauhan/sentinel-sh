@@ -70,6 +70,12 @@ def main():
                 assert [event["seq"] for event in inspected["evidence"]] == behavior["evidence"]
                 assert any(e["path"] == sources[0].name for e in inspected["evidence"])
                 assert all(e["attribution"]["status"] == "unavailable" for e in inspected["evidence"])
+                replay = run("replay", behavior["id"], "--json")
+                assert replay["status"] == "matched" and replay == run("replay", behavior["id"], "--json")
+                assert run("verify", "--incident", behavior["id"], "--json")["verified"]
+                timeline = run("timeline", behavior["id"], "--json")["events"]
+                assert any(row["kind"] == "watch_session" for row in timeline)
+                assert run("explain", behavior["id"], "--json")["signals"] == behavior["signals"]
 
                 renamed = root / "renamed-document"
                 sources[-1].rename(renamed)
@@ -80,6 +86,7 @@ def main():
                 canary_start = time.time_ns()
                 (root / ".sentinel-canary").write_bytes(b"fixture canary tamper")
                 canary = wait_for(output, lambda event: event.get("rule") == "canary_integrity")
+                assert run("replay", canary["id"], "--json")["status"] == "matched"
                 assert len(run("incidents")) == 2
                 verified = run("verify")
                 assert verified["verified"]

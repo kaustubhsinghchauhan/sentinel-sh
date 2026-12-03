@@ -202,6 +202,7 @@ class AuthMonitor:
         self.threshold = policy["ssh_threshold"]
         self.offset = None
         self.identity = None
+        self.generation = 0
         self.hits = defaultdict(deque)
         self.next_alert = {}
 
@@ -218,6 +219,7 @@ class AuthMonitor:
                 self.offset = info.st_size
             elif self.identity != identity or self.offset > info.st_size:
                 self.offset = 0
+                self.generation += 1
                 self.hits.clear()
                 self.next_alert.clear()
             self.identity = identity

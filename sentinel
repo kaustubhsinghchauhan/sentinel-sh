@@ -3,7 +3,7 @@ set -euo pipefail
 base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 case "${1:-help}" in
     help|-h|--help)
-        printf '%s\n' 'Usage: sentinel [--config FILE] {status|doctor|watch|incidents|inspect ID|lab status|init|verify|contain|recover|audit|policy}'
+        printf '%s\n' 'Usage: sentinel [--config FILE] {status|doctor|watch|incidents|inspect ID|timeline ID|explain ID|replay ID|lab status|init|verify [--incident ID]|contain|recover|audit|policy|benchmark}'
         ;;
     *)
         exec python3 "$base/lib/sentinel.py" "$@"

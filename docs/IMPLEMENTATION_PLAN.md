@@ -7,7 +7,7 @@
 | 3. Forensics and benchmarking | Build incident replay, expand the labeled workload corpus, and establish repeatable performance and detection benchmarks. |
 | 4. Harden and release | Package deployment, document operations, validate lifecycle and failure recovery, and establish release checks. |
 
-Current scope ends at Phase 2.
+Current scope ends at Phase 3.
 
 ## Phase 1 operation
 
@@ -332,7 +332,26 @@ read -r -p 'Reviewed victim lab IPv4: ' lab_victim
 sudo /usr/bin/python3 tests/lab_nft.py --source "$lab_source" --victim "$lab_victim" --execute
 ```
 
-Phase 2 remains open until the reviewed probe verifies blocking, both traffic
-controls, expiry, cleanup, and restored connectivity in the VM. Record the
-terminal result before marking Phase 2 complete and preparing the combined
-Phase 3 plan for forensic replay and reproducible benchmarking.
+The VM operator subsequently reported that scoped nftables blocking passed
+controlled integration. This historical section retains the review procedure.
+Phase 3 did not repeat the privileged packet check.
+
+## Phase 3 implementation and verification
+
+The sentinels' recorded file and authentication input now includes the clock,
+session fingerprints, and reset information needed to replay the same rules
+offline. Incident verification checks the hash chain and referenced evidence.
+Replay certifies agreement with the recorded input when the installed detector
+matches the recorded version. Original attribution and response actions remain
+forensic evidence.
+
+The benchmark suite uses eight labeled scenarios with disjoint calibration
+and evaluation seeds. Each trial uses a separate synthetic dataset, watcher,
+and ledger. The actual inotify feed drives all four ablations. The ordinary
+runner leaves forwarding, routes, and firewall configuration untouched. The
+optional privileged process fixture requires explicit authorization.
+
+ShellCheck, 9 Bats checks, 18 Python unit tests, both ordinary integration
+suites, and dedicated sshd configuration validation passed. Phase 3 is ready
+for review. The optional privileged benchmark was skipped in this session.
+[Architecture, methodology, and measured experiments](PHASE3.md)

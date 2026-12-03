@@ -1,6 +1,6 @@
 """Phase 1 observation and evidence storage."""
 import argparse
-from collections import Counter, deque
+from collections import Counter
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -18,10 +18,10 @@ import sys
 import time
 import uuid
 
+from detection import CANARY, Detector, canary_transition
 from phase2 import (AUDIT_LOG, AuthMonitor, Response, hardening_audit, identity_key,
                     process_identity, register_worker, settings, start_wall)
 
-CANARY = ".sentinel-canary"
 SAMPLE = 65536
 SCRIPT = Path(__file__).resolve()
 CONFIG_DIR = SCRIPT.parents[1]
@@ -42,7 +42,7 @@ def unique_object(pairs):
     return result
 
 
-def config(path):
+def config(path, offline=False):
     data = json.loads(path.read_text(), object_pairs_hook=unique_object)
     if not isinstance(data, dict) or set(data) - {"root", "state", "audit_log", "policy"}:
         raise ValueError("configuration requires root and state, with optional audit_log and policy")
@@ -53,7 +53,8 @@ def config(path):
             raise ValueError(f"{key} must be an absolute path")
         data[key] = Path(value).resolve()
     root, state = data["root"], data["state"]
-    if root == Path("/") or not root.is_dir() or root == state or state in root.parents or root in state.parents:
+    if (root == Path("/") or (not offline and not root.is_dir())
+            or root == state or state in root.parents or root in state.parents):
         raise ValueError("root must exist and be separate from the state directory")
     return data
 
@@ -148,6 +149,8 @@ class Ledger:
                 stream.seek(offset)
                 for seq, line in enumerate(stream, seq + 1):
                     record = json.loads(line, object_pairs_hook=unique_object)
+                    if not isinstance(record, dict):
+                        raise ValueError(f"invalid ledger record at sequence {seq}")
                     digest = record.pop("hash")
                     if (record["seq"] != seq or record["previous_hash"] != head
                             or hashlib.sha256(encode(record)).hexdigest() != digest
@@ -313,30 +316,6 @@ def mutation_matches(fields, operations):
     return False
 
 
-class Detector:
-    def __init__(self):
-        self.window = deque()
-        self.last_alert = -math.inf
-
-    def add(self, now, relative, operations, delta, evidence):
-        self.window.append((now, relative, operations, delta, evidence))
-        while self.window and now - self.window[0][0] > 5:
-            self.window.popleft()
-        writes = {path for _, path, ops, _, _ in self.window if "write" in ops}
-        renames = {path for _, path, ops, _, _ in self.window if "rename" in ops}
-        deletes = {path for _, path, ops, _, _ in self.window if "delete" in ops}
-        rises = {path for _, path, _, change, _ in self.window if change is not None and change >= 1.5}
-        signals = {"write_paths": len(writes), "rename_paths": len(renames),
-                   "delete_paths": len(deletes), "entropy_rise_paths": len(rises),
-                   "window_seconds": 5, "entropy_delta_threshold": 1.5}
-        if (now - self.last_alert >= 5 and
-                ((len(writes) >= 6 and len(rises) >= 4) or
-                 (len(writes) >= 6 and len(renames | deletes) >= 6))):
-            self.last_alert = now
-            return signals, [record for _, _, _, _, record in self.window]
-        return None
-
-
 def emit(value):
     print(encode(value).decode(), flush=True)
 
@@ -383,6 +362,7 @@ class Watcher:
         self.ledger = Ledger(state)
         self.audit = Audit(cfg["audit_log"])
         self.policy = cfg["policy"]
+        self.cfg = cfg
         self.auth = AuthMonitor(self.policy)
         self.auth_error = None
         self.response = Response(cfg, lambda: transaction(state), SCRIPT, self.audit.attribute)
@@ -422,7 +402,8 @@ class Watcher:
             if event["indicator"] == "ssh_connection":
                 self.record("network_indicator", auth_log=self.policy["auth_log"], **event)
                 continue
-            proof = self.record("ssh_failure", auth_log=self.policy["auth_log"], **event)
+            proof = self.record("ssh_failure", auth_log=self.policy["auth_log"],
+                                auth_generation=self.auth.generation, **event)
             evidence = self.auth.add(event, proof)
             if evidence:
                 self.incident("ssh_brute_force", evidence, source_ip=event["source_ip"],
@@ -439,16 +420,16 @@ class Watcher:
             attribution = self.audit.attribute(self.root / relative, observed / 1e9, operations)
         else:
             attribution = {"status": "missing", "reason": "operation time unknown"}
-        evidence = self.record("file", path=relative, operations=sorted(operations),
+        detector_ns = time.monotonic_ns()
+        evidence = self.record("file", path=relative, operations=sorted(operations), detector_ns=detector_ns,
                                source=source, observed_ns=observed, entropy_delta=delta,
                                baseline=baseline, current=current, attribution=attribution)
         if relative == CANARY:
-            changed = current != baseline
-            if changed and not self.canary_bad:
+            self.canary_bad, alerted = canary_transition(self.canary_bad, baseline, current)
+            if alerted:
                 self.incident("canary_integrity", [evidence], path=relative)
-            self.canary_bad = changed
         elif source == "inotify":
-            result = self.detector.add(time.monotonic(), relative, operations, delta, evidence)
+            result = self.detector.add(detector_ns / 1e9, relative, operations, delta, evidence)
             if result:
                 signals, records = result
                 self.incident("behavioral_correlation", records, signals=signals)
@@ -536,6 +517,8 @@ class Watcher:
                             while b"\n" in diagnostics:
                                 line, diagnostics = diagnostics.split(b"\n", 1)
                                 if line == b"Watches established.":
+                                    from forensic import provenance
+                                    self.record("watch_session", **provenance(self.cfg))
                                     self.reconcile("startup")
                                     self.poll_auth()
                                     self.record("watch_ready", root=str(self.root), mode=self.policy["mode"])
@@ -574,12 +557,50 @@ def diagnostics(cfg):
             "namespaces": {name: (Path("/run/netns") / name).exists() for name in namespaces}}
 
 
+def forensic_command(args, state):
+    from forensic import describe, human_report
+
+    ledger = Ledger(state)
+    incident_id = str(args.incident if args.command == "verify" else args.id)
+    try:
+        if ledger.path.is_symlink() or not ledger.path.is_file():
+            raise ValueError("incident ledger must be an existing regular file")
+        try:
+            fd = os.open(state / "ledger.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            # Exported ledgers may have no lock file.
+            records = list(ledger.records())
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_SH)
+                records = list(ledger.records())
+        result = describe(args.command, records, incident_id)
+        if args.command == "verify":
+            result.update(records=ledger.seq, head=ledger.head)
+        output = encode(result).decode() if args.json else human_report(args.command, result)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+        if args.json:
+            emit({"incident_id": incident_id, "verified": False, "error": str(error)})
+            raise SystemExit(1) from error
+        raise
+    print(output)
+    if result.get("status") in {"diverged", "inconclusive"}:
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="sentinel")
     parser.add_argument("--config", type=Path, default=os.environ.get("SENTINEL_CONFIG"))
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("status", "doctor", "watch", "incidents", "init", "verify", "audit", "policy"):
+    for command in ("status", "doctor", "watch", "incidents", "init", "audit", "policy"):
         commands.add_parser(command)
+    verify = commands.add_parser("verify")
+    verify.add_argument("--incident", type=uuid.UUID)
+    verify.add_argument("--json", action="store_true")
+    for command in ("timeline", "explain", "replay"):
+        action = commands.add_parser(command)
+        action.add_argument("id", type=uuid.UUID)
+        action.add_argument("--json", action="store_true")
     commands.add_parser("inspect").add_argument("id", type=uuid.UUID)
     containment = commands.add_parser("contain").add_mutually_exclusive_group(required=True)
     containment.add_argument("id", nargs="?", type=uuid.UUID)
@@ -588,14 +609,22 @@ def main():
     lab = commands.add_parser("lab")
     lab.add_argument("action", choices=["status", "worker"])
     lab.add_argument("--exercise", action="store_true")
+    from benchmark import add_arguments
+    add_arguments(commands.add_parser("benchmark"))
     args = parser.parse_args()
+    if args.command == "benchmark":
+        from benchmark import execute
+        execute(args)
+        return
     if args.command == "lab" and args.exercise and args.action != "worker":
         parser.error("--exercise requires lab worker")
     diagnostic = args.command == "doctor" or (args.command == "lab" and args.action == "status")
+    offline = args.command in {"timeline", "explain", "replay"} or (
+        args.command == "verify" and args.incident is not None)
     default_config = args.config is None
     config_path = DEFAULT_CONFIG if default_config else CONFIG_DIR / args.config
     try:
-        cfg = config(config_path)
+        cfg = config(config_path, offline=offline)
     except FileNotFoundError as error:
         if default_config and (diagnostic or args.command in {"audit", "policy"}):
             cfg = {"audit_log": AUDIT_LOG, "policy": settings({})}
@@ -604,7 +633,9 @@ def main():
             return
         else:
             raise ValueError(f"configuration file does not exist: {config_path}") from error
-    if diagnostic:
+    if offline:
+        forensic_command(args, cfg["state"])
+    elif diagnostic:
         emit(diagnostics(cfg))
     elif args.command == "audit":
         emit({"controls": hardening_audit()})

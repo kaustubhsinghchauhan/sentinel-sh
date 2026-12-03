@@ -3,8 +3,8 @@
 Sentinel-Sh is an experimental Linux security monitoring and response project.
 It detects ransomware-like file activity and suspicious SSH authentication
 patterns, records the evidence behind each incident, and tests reversible
-responses in an isolated single-VM lab. Phase 1 monitoring and Phase 2 response
-are implemented. Packet-level nftables validation remains open.
+responses in an isolated single-VM lab. Phase 3 adds forensic incident replay
+and reproducible benchmarks to the Phase 1 and Phase 2 runtime.
 
 ## Architecture
 
@@ -65,6 +65,24 @@ namespace diagnostics. For incident details, run `sentinel inspect` with an ID
 from `sentinel incidents`. Recovery uses the action ID returned by containment
 or listed in `sentinel status`.
 
+### Offline incident analysis
+
+Use an incident UUID from `sentinel incidents` and the configuration for
+its ledger.
+
+~~~bash
+read -r -p 'Incident UUID: ' incident_id
+./sentinel timeline "$incident_id"
+./sentinel explain "$incident_id"
+./sentinel replay "$incident_id" --json
+./sentinel verify --incident "$incident_id"
+~~~
+
+Add `--json` to any of these commands for machine-readable output. Replay
+feeds recorded input through the installed rules without using live sensors
+or actuating a response. Older ledgers can still be inspected and verified.
+Exact replay requires the session metadata and clocks recorded by Phase 3.
+
 Place `--config` before the subcommand. `SENTINEL_CONFIG` can also select the
 configuration file. By default, Sentinel looks for `sentinel.json` next to the
 launcher. Relative config file paths resolve from that directory. The
@@ -102,15 +120,35 @@ dedicated sshd configuration. `sudo /usr/bin/python3 tests/lab_ssh.py --port 422
 checks a host-key handshake inside the victim namespace. Review the packet
 probe and its instructions before running it. [Network acceptance procedure](docs/IMPLEMENTATION_PLAN.md#phase-2-network-response-acceptance)
 
+### Reproducible benchmarks
+
+The benchmark runs observe-only in fresh synthetic directories. The full
+production detector and three ablations are evaluated on the same recorded
+event stream. Reports keep calibration and evaluation results separate.
+
+~~~bash
+./sentinel benchmark list
+./sentinel benchmark run all --split calibration
+./sentinel benchmark run all
+./sentinel benchmark compare
+./sentinel benchmark report
+~~~
+
+Use a scenario ID from `list` instead of `all` to run only that scenario.
+Raw ledgers, trial JSON, CSV tables, and the Markdown report are stored
+under the ignored `.sentinel-lab/benchmarks/` directory by default.
+[Replay architecture and benchmark methodology](docs/PHASE3.md)
+
 ## Development status
 
 | Area | Status |
 | --- | --- |
 | Phase 1 monitoring and evidence | Automated tests exercise filesystem detection, canary integrity, incident inspection, and ledger verification. |
 | Phase 2 host response | The VM operator verified live audit attribution and automatic stop and recovery of a synthetic worker. The ordinary integration suite also exercises explicit pidfd stop and idempotent recovery. |
-| Phase 2 SSH and network response | SSH correlation is covered by automated tests, and the VM operator verified a dedicated SSH handshake. Packet-level nftables selectivity, expiry, and restored connectivity remain pending. The optional cgroup freezer path also remains unverified. |
-| Test suite | ShellCheck, 9 Bats tests, 14 Python unit tests, both ordinary integration suites, and dedicated sshd configuration validation passed. |
-| Planned work | Forensic incident replay and reproducible security benchmarks are planned for Phase 3. Stepping-stone network intrusion detection (NIDS) is a future research direction. |
+| Phase 2 SSH and network response | SSH correlation is covered by automated tests. The VM operator reports a dedicated SSH handshake and scoped nftables blocking passed. Phase 3 did not repeat privileged network validation. |
+| Phase 3 replay and benchmarks | Live behavioral, canary, and SSH incidents replayed in integration tests. The benchmark records trials, controls, ablations, and confidence intervals on versioned synthetic scenarios. |
+| Test suite | ShellCheck, 9 Bats tests, 18 Python unit tests, both ordinary integration suites, and dedicated sshd configuration validation passed. |
+| Planned work | Stepping-stone network intrusion detection (NIDS) remains a future research direction. |
 
 ## Limitations
 
