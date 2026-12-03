@@ -1,0 +1,42 @@
+name: Ordinary checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ordinary test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends bash coreutils python3 inotify-tools shellcheck bats tar
+      - name: Installation preflight and ShellCheck
+        run: |
+          test "$(id -u)" -ne 0
+          ./sentinel doctor --check
+          shellcheck sentinel
+      - name: Bats CLI tests
+        run: bats tests/cli.bats
+      - name: Python unit tests including detector compatibility
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Ordinary integration
+        run: |
+          /usr/bin/python3 tests/integration.py
+          /usr/bin/python3 tests/phase2_integration.py
+      - name: Forensic replay and evidence integrity
+        run: |
+          /usr/bin/python3 -m unittest discover -s tests -p test_phase3.py -v
+          /usr/bin/python3 -m unittest discover -s tests -p test_security.py -v

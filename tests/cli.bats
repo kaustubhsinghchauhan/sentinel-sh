@@ -24,6 +24,18 @@ setup() {
     [[ "$output" == *'"mode":"observe"'* ]]
 }
 
+@test "doctor preflight reports interpreters and requires a watcher tool" {
+    run "$sentinel" doctor --check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"python_executable":"/usr/bin/python3"'* ]]
+    [[ "$output" == *'"watch_preflight":{"errors":[],"ok":true}'* ]]
+
+    mkdir "$BATS_TEST_TMPDIR/empty-path"
+    run env PATH="$BATS_TEST_TMPDIR/empty-path" "$sentinel" doctor --check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'install inotify-tools'* ]]
+}
+
 @test "lab status reports namespace handles" {
     run "$sentinel" lab status
     [ "$status" -eq 0 ]
@@ -34,6 +46,15 @@ setup() {
 @test "unknown commands fail" {
     run "$sentinel" nonexistent
     [ "$status" -ne 0 ]
+}
+
+@test "launcher uses the system Python and ignores Python environment overrides" {
+    mkdir "$BATS_TEST_TMPDIR/bin"
+    printf '#!/bin/bash\nexit 77\n' > "$BATS_TEST_TMPDIR/bin/python3"
+    chmod +x "$BATS_TEST_TMPDIR/bin/python3"
+    run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" PYTHONHOME=/unavailable "$sentinel" doctor
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"mode":"observe"'* ]]
 }
 
 write_config() {

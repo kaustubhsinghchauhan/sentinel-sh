@@ -1,11 +1,15 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
-base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+base=$(CDPATH='' cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 case "${1:-help}" in
     help|-h|--help)
         printf '%s\n' 'Usage: sentinel [--config FILE] {status|doctor|watch|incidents|inspect ID|timeline ID|explain ID|replay ID|lab status|init|verify [--incident ID]|contain|recover|audit|policy|benchmark}'
         ;;
     *)
-        exec python3 "$base/lib/sentinel.py" "$@"
+        if [[ ! -x /usr/bin/python3 ]]; then
+            printf '%s\n' 'sentinel: install the Ubuntu python3 package (/usr/bin/python3)' >&2
+            exit 1
+        fi
+        exec /usr/bin/python3 -Es "$base/lib/sentinel.py" "$@"
         ;;
 esac

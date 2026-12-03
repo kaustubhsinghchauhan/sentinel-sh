@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ class TrialFailure(ValueError):
 
 
 def rules():
-    return subprocess.check_output(["auditctl", "-l"], text=True, timeout=5)
+    return subprocess.check_output(["/usr/sbin/auditctl", "-l"], text=True, timeout=5)
 
 
 def stop_child(child, resume=False):
@@ -314,11 +315,11 @@ def exercise_arm(seed, folder, total, lab, result):
 
     before = rules()
     rule = [str(root), "-p", "wa", "-k", "sentinel_sh"]
+    if any(str(root) in shlex.split(line) for line in before.splitlines()):
+        raise ValueError("the disposable root already has an audit rule")
     watch_log, worker_log = folder / "watch.jsonl", folder / "worker.jsonl"
-    installed = False
     try:
-        subprocess.run(["auditctl", "-w", *rule], check=True, capture_output=True, timeout=5)
-        installed = True
+        subprocess.run(["/usr/sbin/auditctl", "-w", *rule], check=True, capture_output=True, timeout=5)
         run("init")
         with (watch_log.open("wb") as stream, (folder / "watch.stderr").open("wb") as errors,
               worker_log.open("wb") as output):
@@ -370,8 +371,8 @@ def exercise_arm(seed, folder, total, lab, result):
     finally:
         primary = sys.exc_info()[1]
         try:
-            if installed or any(str(root) in line for line in rules().splitlines()):
-                subprocess.run(["auditctl", "-W", *rule], check=True, capture_output=True, timeout=5)
+            if any(shlex.split(line) == ["-w", *rule] for line in rules().splitlines()):
+                subprocess.run(["/usr/sbin/auditctl", "-W", *rule], check=True, capture_output=True, timeout=5)
             if before != rules():
                 raise TrialFailure("harness", "audit rules after cleanup differ from the original rules")
         except TRIAL_ERRORS as error:

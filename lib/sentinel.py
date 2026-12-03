@@ -15,14 +15,20 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
+if sys.version_info < (3, 10):
+    sys.exit("sentinel: system Python 3.10 or newer is required")
+
 from detection import CANARY, DETECTOR_VERSIONS, Detector, canary_transition, make_detector
+from forensic import terminal_text
 from phase2 import (AUDIT_LOG, AttributionError, AuthMonitor, Response, hardening_audit, identity_key,
-                    process_identity, register_worker, settings, start_wall)
+                    private_state, process_identity, register_worker, settings, start_wall)
 
 SAMPLE = 65536
+MAX_LEDGER_LINE = 8 * 1024 * 1024
 SCRIPT = Path(__file__).resolve()
 CONFIG_DIR = SCRIPT.parents[1]
 DEFAULT_CONFIG = CONFIG_DIR / "sentinel.json"
@@ -43,7 +49,11 @@ def unique_object(pairs):
 
 
 def config(path, offline=False):
-    data = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    with regular_file(path, os.O_RDONLY) as stream:
+        raw = stream.read(SAMPLE + 1)
+    if len(raw) > SAMPLE:
+        raise ValueError("configuration exceeds 64 KiB")
+    data = json.loads(raw, object_pairs_hook=unique_object)
     if not isinstance(data, dict) or set(data) - {
             "root", "state", "audit_log", "policy", "detector_version", "shadow_detectors"}:
         raise ValueError("invalid configuration keys")
@@ -87,7 +97,7 @@ def fingerprint(root, relative, full=False, blocks=False, context=False):
         leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         with os.fdopen(leaf, "rb") as stream:
             before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode):
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 return None
             sample = stream.read(SAMPLE)
             digest = hashlib.sha256(sample)
@@ -95,7 +105,7 @@ def fingerprint(root, relative, full=False, blocks=False, context=False):
                 for chunk in iter(lambda: stream.read(SAMPLE), b""):
                     digest.update(chunk)
             after = os.fstat(stream.fileno())
-            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            if after.st_nlink != 1 or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                     after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 return None
             mark = {"sha256": digest.hexdigest(), "bytes": after.st_size,
@@ -140,20 +150,31 @@ def sample_options(cfg):
 
 
 def load_baseline(cfg):
-    data = json.loads((cfg["state"] / "baseline.json").read_bytes())
+    with regular_file(cfg["state"] / "baseline.json", os.O_RDONLY) as stream:
+        data = json.load(stream, object_pairs_hook=unique_object)
     if data["root"] != str(cfg["root"]) or CANARY not in data["files"]:
         raise ValueError("baseline does not match the configured root")
     return data["files"]
 
 
 @contextmanager
-def lock(path, nonblocking=False):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def regular_file(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
-        yield
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"expected a regular file with one link: {path}")
+        with os.fdopen(fd, "ab" if flags & os.O_WRONLY else "rb", closefd=False) as stream:
+            yield stream
     finally:
         os.close(fd)
+
+
+@contextmanager
+def lock(path, nonblocking=False):
+    with regular_file(path, os.O_CREAT | os.O_RDWR) as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        yield
 
 
 class Ledger:
@@ -163,32 +184,45 @@ class Ledger:
         self.head = "0" * 64
         self.seq = 0
         self.offset = 0
+        self.identity = None
 
     def records(self):
         self.head, self.seq, self.offset = "0" * 64, 0, 0
+        self.identity = None
         yield from self.tail()
 
     def tail(self):
         head, seq, offset = self.head, self.seq, self.offset
-        if self.path.exists():
-            with self.path.open("rb") as stream:
+        try:
+            with regular_file(self.path, os.O_RDONLY) as stream:
+                info = os.fstat(stream.fileno())
+                identity = (info.st_dev, info.st_ino)
+                if self.identity is not None and self.identity != identity:
+                    raise ValueError("ledger was replaced")
                 if stream.seek(0, os.SEEK_END) < offset:
                     raise ValueError("ledger size decreased")
                 stream.seek(offset)
-                for seq, line in enumerate(stream, seq + 1):
+                while line := stream.readline(MAX_LEDGER_LINE + 1):
+                    seq += 1
+                    if len(line) > MAX_LEDGER_LINE or not line.endswith(b"\n"):
+                        raise ValueError(f"invalid or oversized ledger line at sequence {seq}")
                     record = json.loads(line, object_pairs_hook=unique_object)
                     if not isinstance(record, dict):
                         raise ValueError(f"invalid ledger record at sequence {seq}")
-                    digest = record.pop("hash")
-                    if (record["seq"] != seq or record["previous_hash"] != head
-                            or hashlib.sha256(encode(record)).hexdigest() != digest
-                            or not line.endswith(b"\n")):
+                    digest = record.pop("hash", None)
+                    if (type(record.get("seq")) is not int or record["seq"] != seq
+                            or type(record.get("time_ns")) is not int or record["time_ns"] < 0
+                            or not isinstance(record.get("kind"), str)
+                            or record.get("previous_hash") != head
+                            or hashlib.sha256(encode(record)).hexdigest() != digest):
                         raise ValueError(f"ledger verification failed at record {seq}")
                     head = digest
                     offset += len(line)
                     yield dict(record, hash=digest)
-        elif offset:
-            raise ValueError("ledger disappeared")
+                self.identity = identity
+        except FileNotFoundError:
+            if offset or self.identity is not None:
+                raise ValueError("ledger disappeared") from None
         self.head, self.seq, self.offset = head, seq, offset
 
     def append(self, kind, **fields):
@@ -197,12 +231,17 @@ class Ledger:
         digest = hashlib.sha256(encode(record)).hexdigest()
         record["hash"] = digest
         line = encode(record) + b"\n"
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "ab") as stream:
+        if len(line) > MAX_LEDGER_LINE:
+            raise ValueError("ledger record exceeds size limit")
+        with regular_file(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND) as stream:
+            info = os.fstat(stream.fileno())
+            identity = (info.st_dev, info.st_ino)
+            if info.st_size != self.offset or (self.identity is not None and self.identity != identity):
+                raise ValueError("ledger changed before append")
             stream.write(line)
             stream.flush()
             os.fsync(stream.fileno())
-        self.head, self.seq = digest, record["seq"]
+        self.head, self.seq, self.identity = digest, record["seq"], identity
         self.offset += len(line)
         return record
 
@@ -244,17 +283,19 @@ class Audit:
     def attribute(self, path, when, operations=()):
         """Return candidates from nearby successful audit syscalls with matching PATH records."""
         try:
-            with self.path.open("rb") as stream:
+            with regular_file(self.path, os.O_RDONLY) as stream:
                 audit_stat = os.fstat(stream.fileno())
                 trusted = (self.path == AUDIT_LOG and audit_stat.st_uid == 0
                            and not audit_stat.st_mode & 0o022)
                 end = stream.seek(0, os.SEEK_END)
                 stream.seek(max(0, end - 262144))
                 if end > 262144:
-                    stream.readline()
-                lines = stream.read(262144).splitlines()
-        except OSError as exc:
-            return {"status": "unavailable", "reason": exc.strerror}
+                    stream.readline(262144)
+                *lines, partial = stream.read(max(0, end - stream.tell())).split(b"\n")
+                if partial:
+                    trusted = False
+        except (OSError, ValueError) as exc:
+            return {"status": "unavailable", "reason": str(exc)}
         groups = {}
         for line in lines:
             line = line.partition(b"\x1d")[0]
@@ -307,7 +348,8 @@ class Audit:
         else:
             status = "candidate"
         result = {"status": status, "candidates": candidates, "window_seconds": 2}
-        if status == "candidate" and len(eligible) == len(candidates) and eligible:
+        if (status == "candidate" and len(eligible) == len(candidates) and eligible
+                and all(identity == eligible[0] for identity in eligible)):
             result.update(status="verified", identity=eligible[0])
         return result
 
@@ -351,6 +393,7 @@ def emit(value):
 def initialize(cfg):
     root, state = cfg["root"], cfg["state"]
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_state(state)
     with lock(state / "watch.lock", nonblocking=True):
         baseline_path = state / "baseline.json"
         if baseline_path.exists():
@@ -364,9 +407,11 @@ def initialize(cfg):
         files = snapshot(root, **sample_options(cfg))
         if CANARY not in files:
             raise ValueError("could not baseline canary")
-        temporary = state / (".baseline-" + uuid.uuid4().hex)
+        fd, name = tempfile.mkstemp(prefix=".baseline-", dir=state)
+        temporary = Path(name)
         try:
-            temporary.write_bytes(encode({"root": str(root), "files": files}) + b"\n")
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encode({"root": str(root), "files": files}) + b"\n")
             temporary.replace(baseline_path)
         finally:
             temporary.unlink(missing_ok=True)
@@ -375,6 +420,7 @@ def initialize(cfg):
 
 def watch(cfg):
     root, state = cfg["root"], cfg["state"]
+    private_state(state)
     with lock(state / "watch.lock", nonblocking=True):
         Watcher(cfg, root, state).run()
 
@@ -574,6 +620,8 @@ class Watcher:
                                     next_scan = time.monotonic() + 3
                                 elif line != b"Setting up watches.  Beware: since -r was given, this may take a while!":
                                     self.record("coverage", reason="inotify_diagnostic", detail=os.fsdecode(line))
+                            if len(diagnostics) > SAMPLE:
+                                raise ValueError("invalid inotifywait diagnostic framing")
                         else:
                             event_buffer += chunk
                             fields = event_buffer.split(b"\0")
@@ -601,10 +649,39 @@ class Watcher:
 def diagnostics(cfg):
     namespaces = ["sentinel-attacker", "sentinel-victim"]
     return {"mode": cfg.get("policy", {}).get("mode", "observe"), "kernel": os.uname().release,
+            "architecture": os.uname().machine, "python": sys.version.split()[0],
+            "python_executable": sys.executable,
             "cgroup_v2": Path("/sys/fs/cgroup/cgroup.controllers").exists(),
             "inotifywait": shutil.which("inotifywait"), "auditctl": shutil.which("auditctl"),
+            "nft": shutil.which("/usr/sbin/nft"), "nsenter": shutil.which("/usr/bin/nsenter"),
             "audit_log_readable": os.access(cfg["audit_log"], os.R_OK),
             "namespaces": {name: (Path("/run/netns") / name).exists() for name in namespaces}}
+
+
+def dependency_preflight(report):
+    missing = []
+    if not report["inotifywait"]:
+        missing.append("install inotify-tools")
+    else:
+        try:
+            probe = subprocess.run([report["inotifywait"], "--help"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=5, env=dict(os.environ, LC_ALL="C"))
+            if probe.returncode not in (0, 1):
+                missing.append("inotifywait --help failed")
+            elif b"--no-newline" not in probe.stdout or b"--no-dereference" not in probe.stdout:
+                missing.append("inotifywait must support --no-newline and --no-dereference")
+        except (OSError, subprocess.SubprocessError):
+            missing.append("inotifywait --help failed")
+    report["watch_preflight"] = {"ok": not missing, "errors": missing}
+    report["pidfd_available"] = False
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            os.close(os.pidfd_open(os.getpid()))
+        except OSError:
+            pass
+        else:
+            report["pidfd_available"] = True
+    return not missing
 
 
 def forensic_command(args, state):
@@ -616,19 +693,17 @@ def forensic_command(args, state):
         if ledger.path.is_symlink() or not ledger.path.is_file():
             raise ValueError("incident ledger must be an existing regular file")
         try:
-            fd = os.open(state / "ledger.lock", os.O_RDONLY | os.O_NOFOLLOW)
+            with regular_file(state / "ledger.lock", os.O_RDONLY) as stream:
+                fcntl.flock(stream, fcntl.LOCK_SH)
+                records = list(ledger.records())
         except FileNotFoundError:
             # Exported ledgers may have no lock file.
             records = list(ledger.records())
-        else:
-            with os.fdopen(fd, "rb") as stream:
-                fcntl.flock(stream, fcntl.LOCK_SH)
-                records = list(ledger.records())
         result = describe(args.command, records, incident_id)
         if args.command == "verify":
             result.update(records=ledger.seq, head=ledger.head)
         output = encode(result).decode() if args.json else human_report(args.command, result)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
         if args.json:
             emit({"incident_id": incident_id, "verified": False, "error": str(error)})
             raise SystemExit(1) from error
@@ -639,11 +714,16 @@ def forensic_command(args, state):
 
 
 def main():
+    os.umask(0o077)
+    if os.geteuid() == 0:
+        os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     parser = argparse.ArgumentParser(prog="sentinel")
     parser.add_argument("--config", type=Path, default=os.environ.get("SENTINEL_CONFIG"))
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("status", "doctor", "watch", "incidents", "init", "audit", "policy"):
+    for command in ("status", "watch", "incidents", "init", "audit", "policy"):
         commands.add_parser(command)
+    commands.add_parser("doctor").add_argument(
+        "--check", action="store_true", help="verify required watcher tooling and report optional pidfd support")
     verify = commands.add_parser("verify")
     verify.add_argument("--incident", type=uuid.UUID)
     verify.add_argument("--json", action="store_true")
@@ -689,7 +769,14 @@ def main():
     if offline:
         forensic_command(args, cfg["state"])
     elif diagnostic:
-        emit(diagnostics(cfg))
+        report = diagnostics(cfg)
+        if args.command == "doctor" and args.check:
+            ready = dependency_preflight(report)
+            emit(report)
+            if not ready:
+                raise SystemExit(1)
+        else:
+            emit(report)
     elif args.command == "audit":
         emit({"controls": hardening_audit()})
     elif args.command == "policy":
@@ -716,6 +803,7 @@ def main():
         except FileNotFoundError:
             emit({"status": "not initialized", "root": str(cfg["root"])})
             return
+        private_state(cfg["state"])
         try:
             with lock(cfg["state"] / "watch.lock", nonblocking=True):
                 watching = False
@@ -734,6 +822,7 @@ def main():
             load_baseline(cfg)
         except FileNotFoundError as error:
             raise ValueError("state is not initialized; run sentinel init with this configuration") from error
+        private_state(cfg["state"])
         ledger = Ledger(cfg["state"])
         with lock(cfg["state"] / "ledger.lock"):
             records = list(ledger.records())
@@ -760,6 +849,7 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         sys.exit(130)
-    except (OSError, ValueError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as error:
-        print(f"sentinel: {error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, TimeoutError,
+            subprocess.SubprocessError) as error:
+        print("sentinel: " + terminal_text(str(error)), file=sys.stderr)
         sys.exit(1)

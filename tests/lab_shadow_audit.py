@@ -102,12 +102,9 @@ def scoped_audit_rule(root, artifact):
         yield report
     finally:
         try:
-            try:
-                # The install may have committed even if its command timed out.
+            # The install may have committed even if its command timed out.
+            if any(shlex.split(line) == ["-w", *rule] for line in auditctl("-l").splitlines()):
                 auditctl("-W", *rule)
-            except subprocess.CalledProcessError:
-                if mentions_rule(auditctl("-l"), root):
-                    raise
             after = auditctl("-l")
             final_status = audit_status()
             report.update(after=final_status, rules_after_sha256=digest(after),

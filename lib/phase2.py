@@ -77,7 +77,7 @@ def start_wall(identity):
 
 
 def private_state(state):
-    info = state.stat()
+    info = state.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError("response requires a state directory owned by the operator with mode 0700")
 
@@ -99,21 +99,33 @@ def register_worker(state, transaction, script, config_path, root=None, study_se
                       config=str(config_path.resolve()), fixture=str(fixture) if fixture else None)
     print(json.dumps(identity_key(identity)), flush=True)
     if fixture is not None:
+        exercise_fixture(fixture, study_seed)
+    while True:
+        signal.pause()
+
+
+def exercise_fixture(fixture, study_seed):
+    fd = os.open(fixture, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("worker fixture must be private and operator-owned")
         # Let audit distinguish the worker's start time and inotify attach to the fixture.
         time.sleep(2)
         rng = random.Random(study_seed) if study_seed is not None else None
         for i in range(32 if rng is not None else 8):
-            initial = fixture / f"fixture-{i}"
-            with initial.open("xb") as stream:
+            initial = f"fixture-{i}"
+            leaf = os.open(initial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            with os.fdopen(leaf, "wb") as stream:
                 line = b"synthetic Sentinel fixture\n"
                 stream.write(line * (rng.randint(40, 450) if rng is not None else 32))
-            initial.rename(fixture / f"renamed-{i}")
+            os.rename(initial, f"renamed-{i}", src_dir_fd=fd, dst_dir_fd=fd)
             if rng is not None:
                 time.sleep(rng.uniform(0.025, 0.045))
         if rng is not None:
             print(json.dumps({"study_complete": True, "seed": study_seed}), flush=True)
-    while True:
-        signal.pause()
+    finally:
+        os.close(fd)
 
 
 def exact_worker(identity, records, script):
@@ -127,9 +139,10 @@ def exact_worker(identity, records, script):
         args = (Path("/proc") / str(identity["pid"]) / "cmdline").read_bytes().split(b"\0")[:-1]
     except OSError:
         return False
-    if args[1:2] != [os.fsencode(script)]:
+    script_index = 2 if args[1:2] == [b"-Es"] else 1
+    if args[script_index:script_index + 1] != [os.fsencode(script)]:
         return False
-    command = args[2:]
+    command = args[script_index + 1:]
     if command[:1] == [b"--config"]:
         command = command[2:]
     elif command and command[0].startswith(b"--config="):
@@ -187,6 +200,10 @@ def process_actuate(identity, records, script, stop, cgroup=None, prepare=lambda
             raise ValueError("worker is already stopped, traced, or exiting")
         if cgroup:
             cgroup_actuate(cgroup, pid, stop, prepare)
+            return
+        if not stop and current["state"] != "T":
+            if current["state"] in {"t", "Z", "X"}:
+                raise ValueError("worker is traced or exiting")
             return
         prepare()
         signal.pidfd_send_signal(with_pid, signal.SIGSTOP if stop else signal.SIGCONT)
@@ -309,14 +326,15 @@ class AuthMonitor:
 
 
 def nft_action(action, policy, recover=False):
+    policy = settings(policy)
     table = "sentinel_" + uuid.UUID(action["id"]).hex
     namespace = Path("/run/netns") / NS
     fd = os.open(namespace, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         identity = [info.st_dev, info.st_ino]
-        host = Path("/proc/1/ns/net").stat()
-        if identity == [host.st_dev, host.st_ino] or action["namespace_identity"] != identity:
+        host = [Path(path).stat() for path in ("/proc/1/ns/net", "/proc/self/ns/net")]
+        if any(identity == [net.st_dev, net.st_ino] for net in host) or action["namespace_identity"] != identity:
             raise ValueError("victim namespace is the host namespace or its identity changed")
         command = ["/usr/bin/nsenter", f"--net=/proc/self/fd/{fd}", "/usr/sbin/nft"]
         nft_transaction(command, fd, table, action, policy, recover)
@@ -325,23 +343,38 @@ def nft_action(action, policy, recover=False):
 
 
 def nft_transaction(command, fd, table, action, policy, recover):
+    marker = "owner_" + uuid.UUID(action["id"]).hex
     if recover:
-        probe = subprocess.run([*command, "-j", "list", "tables"], capture_output=True,
+        probe = subprocess.run([*command, "-j", "-a", "list", "tables"], capture_output=True,
                                text=True, check=True, timeout=5, pass_fds=(fd,))
         tables = json.loads(probe.stdout)["nftables"]
         if not any(item.get("table", {}).get("name") == table
                    and item["table"]["family"] == "inet" for item in tables):
             return
-        script = f"delete table inet {table}\n"
+        probe = subprocess.run([*command, "-j", "-a", "list", "table", "inet", table],
+                               capture_output=True, text=True, check=True, timeout=5, pass_fds=(fd,))
+        objects = json.loads(probe.stdout)["nftables"]
+        entries = [entry for item in objects if (entry := item.get("table"))
+                   and entry.get("name") == table and entry.get("family") == "inet"]
+        if len(entries) != 1 or not any(
+                chain.get("name") == marker and chain.get("table") == table and chain.get("family") == "inet"
+                for item in objects if (chain := item.get("chain"))):
+            raise ValueError("cannot establish ownership of the nftables table")
+        handle = entries[0].get("handle")
+        if type(handle) is not int or handle <= 0:
+            raise ValueError("owned nftables table lacks a valid handle")
+        script = f"delete table inet handle {handle}\n"
     else:
         address = ipaddress.ip_address(action["source_ip"])
         if not address.is_global and not address.is_private:
             raise ValueError("refusing special-use source IP")
-        if address.is_loopback or address.is_unspecified or address.is_multicast or address.is_link_local:
+        if (getattr(address, "scope_id", None) or address.is_loopback
+                or address.is_unspecified or address.is_multicast or address.is_link_local):
             raise ValueError("refusing protected source IP")
         family, match = ("ipv4_addr", "ip") if address.version == 4 else ("ipv6_addr", "ip6")
         duration, port = policy["block_seconds"], policy["ssh_port"]
-        script = (f"add table inet {table}\n"
+        script = (f"create table inet {table}\n"
+                  f"add chain inet {table} {marker}\n"
                   f"add set inet {table} blocked {{ type {family}; flags timeout; }}\n"
                   f"add element inet {table} blocked {{ {address} timeout {duration}s }}\n"
                   f"add chain inet {table} input {{ type filter hook input priority 0; policy accept; }}\n"
@@ -418,6 +451,8 @@ class Response:
     def contain(self, incident_id=None, pid=None, automatic=False):
         if self.cfg.get("shadow_detectors"):
             raise ValueError("shadow comparison cannot authorize response")
+        if self.cfg.get("detector_version", "v1") != "v1":
+            raise ValueError("response requires detector v1")
         private_state(self.cfg["state"])
         mode = self.policy["mode"]
         if mode == "observe" or (automatic and mode != "enforce"):
@@ -439,7 +474,12 @@ class Response:
                     raise ValueError("incident is absent or stale")
                 if incident.get("detector_version", "v1") != "v1":
                     raise ValueError("incidents from non-v1 detectors are observe-only")
-                references = set(incident["evidence"])
+                refs = incident["evidence"]
+                if (not isinstance(refs, list) or not refs
+                        or any(type(seq) is not int or not 0 < seq < incident["seq"] for seq in refs)
+                        or len(set(refs)) != len(refs)):
+                    raise ValueError("incident evidence references must be unique earlier sequence IDs")
+                references = set(refs)
                 evidence = [r for r in records if r["seq"] in references]
                 if not evidence or len(evidence) != len(references):
                     raise ValueError("incident evidence is incomplete")
@@ -531,6 +571,8 @@ class Response:
     def recover(self, action_id):
         if self.cfg.get("shadow_detectors"):
             raise ValueError("shadow comparison cannot authorize response")
+        if self.cfg.get("detector_version", "v1") != "v1":
+            raise ValueError("response requires detector v1")
         private_state(self.cfg["state"])
         with self.transaction() as (records, ledger):
             for record in records:
@@ -554,8 +596,10 @@ class Response:
                         outcome = "original_identity_gone"
                     else:
                         process_actuate(identity, records, self.script, False, action["cgroup"])
-                else:
+                elif action["target"] == "nft":
                     nft_action(action, self.policy, recover=True)
+                else:
+                    raise ValueError("unknown containment target")
             except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
                 ledger.append("recovery_error", action_id=action_id, error=str(exc))
                 raise

@@ -24,12 +24,14 @@ process identities. Evidence is stored in a hash-chained JSON Lines ledger.
 
 ## Installation and quick start
 
-Use a disposable Linux VM. The project was exercised on Ubuntu 26.04 with
-Python 3.14. Install the runtime tools on Ubuntu.
+Use a disposable Linux VM. See the [installation guide](docs/INSTALLATION.md)
+for the pinned checkout, supported platforms, preflight and rollback. The
+[operations guide](docs/OPERATIONS.md) covers configuration, investigation and
+recovery. Install the runtime tools on Ubuntu.
 
 ~~~bash
 sudo apt update
-sudo apt install bash python3 inotify-tools
+sudo apt install bash coreutils python3 inotify-tools
 ~~~
 
 From the repository root, create a fresh private lab with eight synthetic
@@ -51,7 +53,7 @@ with (lab / "quickstart.json").open("x") as stream:
     json.dump({"root": str(root), "state": str(lab / "quickstart-state")}, stream)
 PY
 
-./sentinel --config .sentinel-lab/quickstart.json doctor
+./sentinel --config .sentinel-lab/quickstart.json doctor --check
 ./sentinel --config .sentinel-lab/quickstart.json init
 ./sentinel --config .sentinel-lab/quickstart.json status
 ./sentinel --config .sentinel-lab/quickstart.json incidents
@@ -102,15 +104,10 @@ python3 tests/integration.py
 python3 tests/phase2_integration.py
 ~~~
 
-Live audit validation requires auditd and a readable system audit log. The
-privileged tests install and remove fixture-scoped audit rules. The behavioral
-test copies the quick-start dataset and uses a separate enforce-mode config.
-
-~~~bash
-sudo apt install auditd
-sudo /usr/bin/python3 tests/live_audit.py
-sudo /usr/bin/python3 tests/phase2_integration.py --live-behavior
-~~~
+Live audit validation requires auditd and a trusted system audit log. The
+privileged tests install and remove fixture-scoped audit rules. The
+[security audit](docs/SECURITY_AUDIT.md#vm-operator-commands) has reviewed
+operator commands for the isolated VM and a synthetic enforce-mode fixture.
 
 The network lab requires existing `sentinel-attacker` and `sentinel-victim`
 network namespaces with lab-only addresses. Namespace setup is external to
@@ -121,6 +118,10 @@ checks a host-key handshake inside the victim namespace. Review the packet
 probe and its instructions before running it. [Network acceptance procedure](docs/IMPLEMENTATION_PLAN.md#phase-2-network-response-acceptance)
 
 ### Reproducible benchmarks
+
+The [research summary](docs/RESEARCH_SUMMARY.md) gives the scoped results.
+See the [technical report](docs/RESEARCH_FINAL.md) and
+[reproduction guide](docs/REPRODUCIBILITY.md) for the evidence and methods.
 
 The benchmark runs observe-only in fresh synthetic directories. The full
 production detector and three ablations are evaluated on the same recorded
@@ -166,7 +167,7 @@ workload protocol uses native Linux tools and disposable fixture data.
 | Phase 2 host response | The VM operator verified live audit attribution and automatic stop and recovery of a synthetic worker. The ordinary integration suite also exercises explicit pidfd stop and idempotent recovery. |
 | Phase 2 SSH and network response | SSH correlation is covered by automated tests. The VM operator reports a dedicated SSH handshake and scoped nftables blocking passed. Phase 3 did not repeat privileged network validation. |
 | Phase 3 replay and benchmarks | Live behavioral, canary, and SSH incidents replayed in integration tests. The benchmark records trials, controls, ablations, and confidence intervals on versioned synthetic scenarios. |
-| Test suite | ShellCheck, 9 Bats tests, 18 Python unit tests, both ordinary integration suites, and dedicated sshd configuration validation passed. |
+| Release readiness | Local, GitHub-hosted, and privileged verification results are tracked in the [Phase 4.2 checklist](docs/RELEASE_CHECKLIST.md). |
 | Planned work | Stepping-stone network intrusion detection (NIDS) remains a future research direction. |
 
 ## Limitations

@@ -15,6 +15,10 @@ RULES = {
 }
 
 
+def terminal_text(text):
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in text)
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      allow_nan=False).encode()).hexdigest()
@@ -219,4 +223,4 @@ def human_report(command, result):
     else:
         lines.append(f"Verified hash chain and evidence references {result['evidence_seq']}")
     lines.extend(result.get("missing_context", []))
-    return "\n".join(lines)
+    return "\n".join(map(terminal_text, lines))

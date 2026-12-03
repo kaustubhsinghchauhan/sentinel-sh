@@ -72,3 +72,29 @@ class ShadowAudit(unittest.TestCase):
             self.assertEqual(row["attribution"], {"status": "missing"})
             self.assertEqual(results["live"]["verified_writer_matches"], 0)
             self.assertEqual(results["recheck"]["verified_writer_matches"], 1)
+
+    def test_failed_install_never_removes_a_different_rule_on_the_same_path(self):
+        with tempfile.TemporaryDirectory(prefix="sentinel-benchmark-") as directory:
+            root = Path(directory) / "watched"
+            root.mkdir()
+            listing = ""
+
+            def command(*args):
+                nonlocal listing
+                if args == ("-l",):
+                    return listing
+                if args == ("-s",):
+                    return "enabled 1\npid 11\nlost 0\n"
+                self.assertEqual(args[0], "-w")
+                listing = f"-w {root} -p r -k unrelated\n"
+                raise subprocess.TimeoutExpired(args, 5)
+
+            audit_log = Mock()
+            audit_log.stat.return_value = Mock(st_mode=0o100600, st_uid=0)
+            with (patch("lab_shadow_audit.auditctl", side_effect=command) as run,
+                  patch("lab_shadow_audit.AUDIT_LOG", audit_log),
+                  self.assertRaisesRegex(ValueError, "listing differs")):
+                with scoped_audit_rule(root, root.parent / "rule.json"):
+                    self.fail("install should fail")
+            self.assertFalse(any(call.args[0] == "-W" for call in run.call_args_list))
+            self.assertIn("unrelated", listing)

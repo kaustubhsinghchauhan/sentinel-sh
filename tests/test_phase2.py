@@ -132,11 +132,17 @@ class Phase2(unittest.TestCase):
                         f'type=PATH {event} item=0 name="fixture" nametype={role}\x1dOUID="root"\n'
                     )
                     with (patch("sentinel.AUDIT_LOG", log),
-                          patch("sentinel.os.fstat", return_value=SimpleNamespace(st_uid=0, st_mode=0o640)),
+                          patch("sentinel.os.fstat", return_value=SimpleNamespace(
+                              st_uid=0, st_mode=0o100640, st_nlink=1)),
                           patch("sentinel.start_wall", return_value=now - 2)):
                         result = audit.attribute(Path("/watched/fixture"), now, {operation})
                         self.assertEqual(audit.attribute(Path("/watched/other"), now, {operation})["status"],
                                          "missing")
+                        if expected == "verified":
+                            with log.open("ab") as stream:
+                                stream.write(b"type=SYSCALL")
+                            incomplete = audit.attribute(Path("/watched/fixture"), now, {operation})
+                            self.assertEqual(incomplete["status"], "candidate")
                     self.assertEqual(result["status"], expected)
                     if expected != "missing":
                         self.assertEqual(result["candidates"][0]["operation_match"], a2 != "80000")
