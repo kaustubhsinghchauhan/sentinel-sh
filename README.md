@@ -1,0 +1,131 @@
+# Sentinel-Sh
+
+Sentinel-Sh is an experimental Linux security monitoring and response project.
+It detects ransomware-like file activity and suspicious SSH authentication
+patterns, records the evidence behind each incident, and tests reversible
+responses in an isolated single-VM lab. Phase 1 monitoring and Phase 2 response
+are implemented. Packet-level nftables validation remains open.
+
+## Architecture
+
+The Bash launcher runs a Python standard-library CLI. The watcher consumes
+recursive inotify events, samples files for entropy and hash changes, and
+correlates activity against a baseline and a canary. It correlates Linux
+auditd records with filesystem operations, paths, timestamps, and live
+process identities. Evidence is stored in a hash-chained JSON Lines ledger.
+
+| Capability | Current implementation |
+| --- | --- |
+| Behavioral ransomware detection | Correlates bursts of writes with baseline-relative entropy increases or rename and delete activity. Canary changes generate separate incidents. |
+| SSH intrusion detection | Reads a configured OpenSSH log, records connection indicators, and correlates authentication failures per source address. |
+| Linux hardening audit | Evaluates 17 host controls through a read-only CLI command. |
+| Reversible process containment | Rechecks qualifying audit evidence and pins the registered lab process with a pidfd before stopping it. Recovery works after the watcher exits. Automatic behavioral containment requires explicit opt-in and sufficient verified mutations from one worker. |
+| Network response | Can apply a time-limited source block on a dedicated SSH port inside an existing victim namespace. Recovery removes the action's table. |
+
+## Installation and quick start
+
+Use a disposable Linux VM. The project was exercised on Ubuntu 26.04 with
+Python 3.14. Install the runtime tools on Ubuntu.
+
+~~~bash
+sudo apt update
+sudo apt install bash python3 inotify-tools
+~~~
+
+From the repository root, create a fresh private lab with eight synthetic
+documents. The setup refuses to overwrite an existing dataset or config.
+
+~~~bash
+umask 077
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+lab = Path(".sentinel-lab").resolve()
+lab.mkdir(mode=0o700, exist_ok=True)
+root = lab / "dataset"
+root.mkdir(mode=0o700)
+for index in range(8):
+    (root / f"document-{index}.txt").write_text("Sentinel synthetic document\n" * 256)
+with (lab / "quickstart.json").open("x") as stream:
+    json.dump({"root": str(root), "state": str(lab / "quickstart-state")}, stream)
+PY
+
+./sentinel --config .sentinel-lab/quickstart.json doctor
+./sentinel --config .sentinel-lab/quickstart.json init
+./sentinel --config .sentinel-lab/quickstart.json status
+./sentinel --config .sentinel-lab/quickstart.json incidents
+./sentinel --config .sentinel-lab/quickstart.json verify
+./sentinel --config .sentinel-lab/quickstart.json watch
+~~~
+
+The watcher runs in the foreground in observe mode. Press Ctrl+C to stop it.
+Use `./sentinel audit` for host checks and `./sentinel lab status` for
+namespace diagnostics. For incident details, run `sentinel inspect` with an ID
+from `sentinel incidents`. Recovery uses the action ID returned by containment
+or listed in `sentinel status`.
+
+Place `--config` before the subcommand. `SENTINEL_CONFIG` can also select the
+configuration file. By default, Sentinel looks for `sentinel.json` next to the
+launcher. Relative config file paths resolve from that directory. The
+configured watched root and state paths must be absolute and separate.
+
+## Single-VM test laboratory
+
+The ordinary integration suites create disposable directories and synthetic
+workloads. Run them from the repository root.
+
+~~~bash
+sudo apt install shellcheck bats
+shellcheck sentinel
+bats tests/cli.bats
+python3 -m unittest discover -s tests -v
+python3 tests/integration.py
+python3 tests/phase2_integration.py
+~~~
+
+Live audit validation requires auditd and a readable system audit log. The
+privileged tests install and remove fixture-scoped audit rules. The behavioral
+test copies the quick-start dataset and uses a separate enforce-mode config.
+
+~~~bash
+sudo apt install auditd
+sudo /usr/bin/python3 tests/live_audit.py
+sudo /usr/bin/python3 tests/phase2_integration.py --live-behavior
+~~~
+
+The network lab requires existing `sentinel-attacker` and `sentinel-victim`
+network namespaces with lab-only addresses. Namespace setup is external to
+Sentinel. With `iproute2`, `nftables`, `openssh-client`, and `openssh-server`
+available in the VM, `python3 tests/lab_ssh.py --config-only` checks the
+dedicated sshd configuration. `sudo /usr/bin/python3 tests/lab_ssh.py --port 42222`
+checks a host-key handshake inside the victim namespace. Review the packet
+probe and its instructions before running it. [Network acceptance procedure](docs/IMPLEMENTATION_PLAN.md#phase-2-network-response-acceptance)
+
+## Development status
+
+| Area | Status |
+| --- | --- |
+| Phase 1 monitoring and evidence | Automated tests exercise filesystem detection, canary integrity, incident inspection, and ledger verification. |
+| Phase 2 host response | The VM operator verified live audit attribution and automatic stop and recovery of a synthetic worker. The ordinary integration suite also exercises explicit pidfd stop and idempotent recovery. |
+| Phase 2 SSH and network response | SSH correlation is covered by automated tests, and the VM operator verified a dedicated SSH handshake. Packet-level nftables selectivity, expiry, and restored connectivity remain pending. The optional cgroup freezer path also remains unverified. |
+| Test suite | ShellCheck, 9 Bats tests, 14 Python unit tests, both ordinary integration suites, and dedicated sshd configuration validation passed. |
+| Planned work | Forensic incident replay and reproducible security benchmarks are planned for Phase 3. Stepping-stone network intrusion detection (NIDS) is a future research direction. |
+
+## Limitations
+
+- Recursive inotify can miss short-lived activity during setup, directory
+  changes, or queue loss. Periodic reconciliation can detect persistent changes
+  and canary tampering. It cannot reconstruct their original operations or
+  authorize containment.
+- Audit operation matching supports x86-64 and AArch64. An open-for-write match
+  is a candidate. Automatic behavioral response requires sufficient verified
+  rename or delete evidence from the registered lab worker.
+- The ledger detects edits to retained records. Save the verified head and
+  record count separately if you need to detect later truncation or complete log
+  replacement.
+- Use synthetic data in a disposable lab. The recorded measurements describe
+  individual runs.
+
+The [implementation plan](docs/IMPLEMENTATION_PLAN.md) records policy options,
+test procedures, observed outcomes, and unresolved checks.
